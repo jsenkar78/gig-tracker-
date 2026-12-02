@@ -67,7 +67,7 @@ def per_platform(df: pd.DataFrame) -> dict:
 
 entries = load_entries()
 writeoffs = load_writeoffs()
-last_odo = float(entries.iloc[-1]["odo_end"]) if not entries.empty else 0.0
+last_odo = float(entries.sort_values("entry_date").iloc[-1]["odo_end"]) if not entries.empty else 0.0
 
 
 # ---------------- Tabs ----------------
@@ -82,26 +82,51 @@ with tab_entry:
     with st.form("add_entry", clear_on_submit=True):
         col1, col2 = st.columns(2)
         with col1:
-            entry_date = st.date_input("Date", value=date.today(), max_value=date.today())
             entry_type = st.selectbox("Entry Type", ["Business", "Personal"])
+            
             if entry_type == "Business":
+                entry_date = st.date_input("Date", value=date.today(), max_value=date.today())
                 platform = st.selectbox("Platform", PLATFORMS)
                 income = st.number_input("Income ($)", min_value=0.0, step=0.01)
                 hours_worked = st.number_input("Hours Worked (Active)", min_value=0.0, step=0.1)
+            else:
+                # Date Range for Personal Entries
+                date_range = st.date_input("Date Range", value=(date.today(), date.today()), max_value=date.today())
+                if isinstance(date_range, tuple) and len(date_range) == 2:
+                    start_date, end_date = date_range
+                else:
+                    start_date = end_date = date_range
+                entry_date = start_date
+                
         with col2:
             odo_start = st.number_input("Odometer start", min_value=0.0, step=0.1, value=last_odo)
             odo_end = st.number_input("Odometer end", min_value=0.0, step=0.1, value=last_odo)
+            
         notes = st.text_input("Notes (optional)")
         submitted = st.form_submit_button("💾 Save")
 
         if submitted:
             if odo_end <= odo_start:
                 st.error("❌ End odometer must be greater than start.")
+            elif entry_type == "Business" and hours_worked <= 0:
+                st.error("❌ Error: You must enter Hours Worked for Business entries to keep your hourly wage accurate.")
             else:
                 try:
                     final_income = float(income) if entry_type == "Business" else 0.0
                     final_platform = platform if entry_type == "Business" else "N/A"
                     final_hours = float(hours_worked) if entry_type == "Business" else 0.0
+                    
+                    # Check for Odometer Mismatch (Only for Business entries to avoid warning when logging a lump personal trip)
+                    if entry_type == "Business":
+                        past_entries = entries[entries["entry_date"] < entry_date].sort_values("entry_date")
+                        if not past_entries.empty:
+                            prev_odo = float(past_entries.iloc[-1]["odo_end"])
+                            if odo_start != prev_odo and odo_start != 0:
+                                st.warning(f"⚠️ Odometer mismatch: Last logged entry ended at {prev_odo:,.1f}, but you started at {odo_start:,.1f}. Did you forget to log a personal trip?")
+
+                    # Format notes for Personal Date Ranges
+                    if entry_type == "Personal" and start_date != end_date:
+                        notes = f"Personal Trip: {start_date} to {end_date}. {notes}".strip()
                     
                     sb.table("entries").insert({
                         "entry_date": entry_date.isoformat(), "entry_type": entry_type,
@@ -124,7 +149,7 @@ with tab_entry:
                     st.error(f"Save failed: {e}")
 
 
-# ================= TAB 2: VIEW / BREAKDOWN =================
+              # ================= TAB 2: VIEW / BREAKDOWN =================
 with tab_view:
     if entries.empty:
         st.info("No entries yet. Add one in the ➕ tab.")
@@ -145,6 +170,7 @@ with tab_view:
         month_income = month_df_biz["income"].sum()
         month_biz_miles = month_df_biz["miles"].sum()
         month_pers_miles = month_df_pers["miles"].sum()
+        month_total_miles = month_biz_miles + month_pers_miles
         month_mileage = month_df_biz["mileage_ded"].sum()
         month_rec = recurring_total(writeoffs, weeks=days_in_month / 7, months=1.0)
         month_total_writeoffs = month_mileage + month_rec
@@ -166,15 +192,26 @@ with tab_view:
         }
         st.dataframe(pd.DataFrame(summary_data), hide_index=True, use_container_width=True)
 
-        st.subheader("🚙 Income by platform (this month)")
+        st.subheader("🚙 Mileage & Platforms (this month)")
         pp = per_platform(month_df)
         
         platform_data = {
             "DoorDash": [f"${pp['DoorDash']['income']:,.2f}", f"{pp['DoorDash']['miles']:,.1f} mi"],
             "Uber": [f"${pp['Uber']['income']:,.2f}", f"{pp['Uber']['miles']:,.1f} mi"],
-            "Other": [f"${pp['Other']['income']:,.2f}", f"{pp['Other']['miles']:,.1f} mi"]
+            "Other": [f"${pp['Other']['income']:,.2f}", f"{pp['Other']['miles']:,.1f} mi"],
+            "TOTALS": [f"${month_income:,.2f}", f"{month_biz_miles:,.1f} mi"]
         }
         st.dataframe(pd.DataFrame(platform_data, index=["Income", "Miles"]), use_container_width=True)
+        
+        st.markdown(f"""
+        <div style="background-color: #e6f3ff; padding: 10px; border-radius: 5px; font-weight: bold; font-size: 14px; margin-top: -10px; margin-bottom: 20px;">
+            <div style="display: flex; justify-content: space-between;">
+                <span>Total Biz Miles: {month_biz_miles:,.1f}</span>
+                <span>Total Pers Miles: {month_pers_miles:,.1f}</span>
+                <span>Overall Total: {month_total_miles:,.1f} mi</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
 
         st.divider()
 
@@ -227,8 +264,8 @@ with tab_view:
                 else:
                     st.caption(f"📈 **Running total through Week {idx}:** Gross ${run_income:,.2f} | Write-offs ${run_writeoffs:,.2f} | Net ${run_profit:,.2f}")
 
-                    wk_table = wk_df[["entry_date", "platform", "income", "hours_worked", "miles", "mileage_ded", "taxable_profit", "notes"]].rename(columns={
-                        "entry_date": "Date", "platform": "Platform", "income": "Income", 
+                    wk_table = wk_df[["entry_date", "entry_type", "platform", "income", "hours_worked", "miles", "mileage_ded", "taxable_profit", "notes"]].rename(columns={
+                        "entry_date": "Date", "entry_type": "Type", "platform": "Platform", "income": "Income", 
                         "hours_worked": "Hours", "miles": "Miles", 
                         "mileage_ded": "Mileage Shield", "taxable_profit": "Net Profit", "notes": "Notes"
                     })
@@ -238,7 +275,7 @@ with tab_view:
                         "Mileage Shield": "${:,.2f}", "Net Profit": "${:,.2f}"
                     }), use_container_width=True, hide_index=True)
                     
-                    # LOCKED TOTAL ROW (Clearly shows Income - Deductions = Net Profit)
+                    # LOCKED TOTAL ROW
                     st.markdown(f"""
                     <div style="background-color: #f0f2f6; padding: 10px; border-radius: 5px; font-weight: bold; font-size: 14px;">
                         <div style="display: flex; justify-content: space-between; margin-bottom: 5px;">
@@ -254,14 +291,17 @@ with tab_view:
                         <div style="display: flex; justify-content: space-between; color: #0068c9;">
                             <span>Net Profit:</span> <span>${wk_net_profit:,.2f}</span>
                         </div>
+                        <div style="font-size: 12px; color: #888; margin-top: 10px; border-top: 1px solid #ddd; padding-top: 5px;">
+                            Biz Miles: {wk_biz_miles:,.1f} | Pers Miles: {wk_pers_miles:,.1f} | Total: {wk_biz_miles + wk_pers_miles:,.1f}
+                        </div>
                     </div>
                     """, unsafe_allow_html=True)
 
         st.divider()
 
         st.subheader("🗂️ All entries this month")
-        display_df = month_df[["entry_date", "platform", "income", "hours_worked", "miles", "mileage_ded", "taxable_profit", "notes"]].rename(columns={
-            "entry_date": "Date", "platform": "Platform", "income": "Income", 
+        display_df = month_df[["entry_date", "entry_type", "platform", "income", "hours_worked", "miles", "mileage_ded", "taxable_profit", "notes"]].rename(columns={
+            "entry_date": "Date", "entry_type": "Type", "platform": "Platform", "income": "Income", 
             "hours_worked": "Hours", "miles": "Miles", 
             "mileage_ded": "Mileage Shield", "taxable_profit": "Net Profit", "notes": "Notes"
         }).sort_values("Date", ascending=False)
@@ -286,6 +326,11 @@ with tab_view:
             <div style="display: flex; justify-content: space-between; color: #0068c9;">
                 <span>Net Schedule C Profit:</span> <span>${month_net_profit:,.2f}</span>
             </div>
+            <div style="font-size: 12px; color: #888; margin-top: 10px; border-top: 1px solid #ddd; padding-top: 5px; display: flex; justify-content: space-between;">
+                <span>Biz Miles: {month_biz_miles:,.1f}</span>
+                <span>Pers Miles: {month_pers_miles:,.1f}</span>
+                <span>Total: {month_total_miles:,.1f}</span>
+            </div>
         </div>
         """, unsafe_allow_html=True)
 
@@ -293,7 +338,7 @@ with tab_view:
             entry_ids = month_df["id"].tolist()
             selected_entry_id = st.selectbox(
                 "Select entry to edit or delete", options=entry_ids,
-                format_func=lambda i: f"#{i} — {month_df.loc[month_df['id']==i, 'entry_date'].iloc[0]} | {month_df.loc[month_df['id']==i, 'platform'].iloc[0]} | ${month_df.loc[month_df['id']==i, 'income'].iloc[0]:.2f}",
+                format_func=lambda i: f"#{i} — {month_df.loc[month_df['id']==i, 'entry_date'].iloc[0]} | {month_df.loc[month_df['id']==i, 'entry_type'].iloc[0]} | ${month_df.loc[month_df['id']==i, 'income'].iloc[0]:.2f}",
             )
             erow = month_df.loc[month_df["id"] == selected_entry_id].iloc[0]
 
@@ -364,7 +409,8 @@ with tab_view:
                 f"**Total Write-offs:** ${month_total_writeoffs:,.2f}  \n"
                 f"**Net Schedule C Profit:** ${month_net_profit:,.2f}  \n"
                 f"**Suggested Tax Set-Aside:** ${month_tax_savings:,.2f}  \n"
-                f"**Total Hours Worked:** {month_hours:,.1f} (${month_hourly:,.2f}/hr avg)"
+                f"**Total Hours Worked:** {month_hours:,.1f} (${month_hourly:,.2f}/hr avg)  \n"
+                f"**Miles Logged:** {month_biz_miles:,.1f} Biz / {month_pers_miles:,.1f} Pers / {month_total_miles:,.1f} Total"
             )
             st.caption("Press Ctrl+P (or Cmd+P on Mac) to print this report.")
 
@@ -413,4 +459,4 @@ with tab_writeoffs:
         if wsub and wname:
             sb.table("writeoffs").insert({"name": wname, "amount": float(wamount), "frequency": wfreq, "active": True}).execute()
             st.success(f"✅ Added {wname} — ${wamount:.2f}/{wfreq}")
-            st.rerun()
+            st.rerun()                   
