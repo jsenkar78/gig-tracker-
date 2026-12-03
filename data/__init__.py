@@ -1,1 +1,1 @@
-# Data access layer
+# Data access layer for Supabase tables
