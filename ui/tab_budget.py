@@ -169,7 +169,7 @@ def render_budget_tab(
 
     st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
 
-    st.divider()
+st.divider()
     st.subheader(f"🗂️ {picked_label} — Spending by Category & Subcategory")
     if month_exp.empty:
         st.info("No expenses logged for this month yet. Add expenses in the ➕ tab.")
