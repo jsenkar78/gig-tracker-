@@ -5,6 +5,7 @@ import streamlit as st
 from config.irs_rules import PLATFORMS, get_mileage_rate
 from data.supabase_repo import (
     get_or_create_category,
+    insert_account_inflow,
     insert_entry,
     insert_personal_expense,
 )
@@ -16,8 +17,8 @@ def render_entry_tab(
     categories_df: pd.DataFrame | None = None,
     sb=None,
 ) -> None:
-    """Render Tab 1: Daily Business/Personal odometer entry + unified expense logging."""
-    st.subheader("Add a daily entry")
+    """Render Personal & Bank Ledger Entry: Unified Driving Log, Deposits & Expenses."""
+    st.subheader("🚗 Log Daily Driving (Business & Personal Odometer)")
 
     pending_warning = st.session_state.pop("pending_odo_warning", None)
     if pending_warning:
@@ -31,7 +32,7 @@ def render_entry_tab(
             if entry_type == "Business":
                 entry_date = st.date_input("Date", value=date.today(), max_value=date.today())
                 platform = st.selectbox("Platform", PLATFORMS)
-                income = st.number_input("Income ($)", min_value=0.0, step=0.01)
+                income = st.number_input("Gig Income ($)", min_value=0.0, step=0.01)
                 hours_worked = st.number_input("Hours Worked (Active)", min_value=0.0, step=0.1)
                 start_date = end_date = entry_date
             else:
@@ -56,7 +57,7 @@ def render_entry_tab(
             odo_end = st.number_input("Odometer end", min_value=0.0, step=0.1, value=float(last_odo))
 
         notes = st.text_input("Notes (optional)")
-        submitted = st.form_submit_button("💾 Save")
+        submitted = st.form_submit_button("💾 Save Driving Entry")
 
         if submitted:
             if odo_end <= odo_start:
@@ -110,9 +111,45 @@ def render_entry_tab(
                 except Exception as exc:
                     st.error(f"Save failed: {exc}")
 
-    # ---------------- UNIFIED EXPENSE / SPENDING ENTRY ---------------- #
     st.divider()
-    st.subheader("💳 Log an expense (Category → Subcategory)")
+    st.subheader("🏦 Checking Account Deposit / Opening Balance (Non-Taxable)")
+    st.caption(
+        "Log your starting bank balance or non-taxable deposits (gifts, support, refunds, transfers) "
+        "so your checking account balance reconciles without affecting Schedule C taxes."
+    )
+
+    with st.form("add_inflow_form", clear_on_submit=True):
+        i1, i2, i3 = st.columns(3)
+        inf_date = i1.date_input("Date", value=date.today(), max_value=date.today(), key="inf_date_input")
+        inf_type = i2.selectbox("Deposit Type", ["Non-Taxable Deposit", "Opening Balance"], key="inf_type_select")
+        inf_amt = i3.number_input("Amount ($)", min_value=0.0, step=0.01, key="inf_amt_input")
+
+        i4, i5 = st.columns(2)
+        inf_source = i4.text_input("Source (optional)", placeholder="e.g. Jan 1 Starting Balance, Gift / Support")
+        inf_notes = i5.text_input("Notes (optional)", key="inf_notes_input")
+
+        if st.form_submit_button("💾 Save Bank Inflow"):
+            if float(inf_amt) <= 0:
+                st.error("❌ Please enter an amount greater than $0.00.")
+            else:
+                try:
+                    insert_account_inflow(
+                        {
+                            "inflow_date": inf_date.isoformat(),
+                            "inflow_type": inf_type,
+                            "source_name": (inf_source or "").strip(),
+                            "amount": float(inf_amt),
+                            "notes": (inf_notes or "").strip(),
+                        },
+                        sb=sb,
+                    )
+                    st.success(f"✅ Saved {inf_type}: ${float(inf_amt):,.2f}")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not save bank inflow: {exc}")
+
+    st.divider()
+    st.subheader("💳 Log Outgoing Expense (Category → Subcategory)")
     st.caption(
         "Dropdowns only show categories and subcategories you have created. "
         "Choose '➕ New Category' or '➕ New Subcategory' to save a new one automatically."
@@ -129,8 +166,16 @@ def render_entry_tab(
 
     if selected_main == "➕ New Category":
         c_new1, c_new2 = st.columns(2)
-        chosen_main = c_new1.text_input("New Main Category Name", placeholder="e.g. Groceries, Entertainment, Bills", key="exp_new_main_txt")
-        chosen_sub = c_new2.text_input("First Subcategory Name", placeholder="e.g. Meat & Proteins, Fast Food", key="exp_new_sub_for_cat_txt")
+        chosen_main = c_new1.text_input(
+            "New Main Category Name",
+            placeholder="e.g. Groceries, Entertainment, Bills",
+            key="exp_new_main_txt",
+        )
+        chosen_sub = c_new2.text_input(
+            "First Subcategory Name",
+            placeholder="e.g. Meat & Proteins, Fast Food",
+            key="exp_new_sub_for_cat_txt",
+        )
     else:
         chosen_main = selected_main
         sub_cats = sorted(
