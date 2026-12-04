@@ -1,5 +1,5 @@
-from datetime import date, datetime, timedelta
 from calendar import monthrange
+from datetime import date, datetime, timedelta
 import pandas as pd
 import streamlit as st
 
@@ -169,7 +169,7 @@ def render_budget_tab(
 
     st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
 
-st.divider()
+    st.divider()
     st.subheader(f"🗂️ {picked_label} — Spending by Category & Subcategory")
     if month_exp.empty:
         st.info("No expenses logged for this month yet. Add expenses in the ➕ tab.")
@@ -205,8 +205,9 @@ st.divider()
             ).style.format({"Spent": "${:,.2f}"}),
             use_container_width=True,
             hide_index=True,
-        ) 
-            st.divider()
+        )
+
+    st.divider()
     st.subheader(f"📅 {picked_year} Full-Year / Year-to-Date Roll-Up")
 
     yr_entries = (
@@ -226,7 +227,7 @@ st.divider()
     yr_mileage_ded = float(yr_biz["mileage_ded"].sum()) if not yr_biz.empty else 0.0
     yr_spent = float(yr_exp["amount"].sum()) if not yr_exp.empty else 0.0
 
-    # Active recurring write-offs annualized/pro-rated or one-time items in picked_year
+    # Active recurring write-offs annualized or one-time items in picked_year
     yr_wo_total = 0.0
     if writeoffs is not None and not writeoffs.empty:
         active_wo = writeoffs[writeoffs["active"] == True]
@@ -293,4 +294,3 @@ st.divider()
             use_container_width=True,
             hide_index=True,
         )
-        
