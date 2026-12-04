@@ -205,4 +205,92 @@ def render_budget_tab(
             ).style.format({"Spent": "${:,.2f}"}),
             use_container_width=True,
             hide_index=True,
+        ) 
+            st.divider()
+    st.subheader(f"📅 {picked_year} Full-Year / Year-to-Date Roll-Up")
+
+    yr_entries = (
+        entries[entries["entry_date"].apply(lambda d: d.year) == picked_year].copy()
+        if not entries.empty
+        else pd.DataFrame()
+    )
+    yr_exp = (
+        exp_df[exp_df["expense_date"].apply(lambda d: d.year) == picked_year].copy()
+        if not exp_df.empty
+        else pd.DataFrame()
+    )
+
+    yr_biz = yr_entries[yr_entries["entry_type"] == "Business"] if not yr_entries.empty else pd.DataFrame()
+    yr_gross = float(yr_biz["income"].sum()) if not yr_biz.empty else 0.0
+    yr_miles = float(yr_biz["miles"].sum()) if not yr_biz.empty else 0.0
+    yr_mileage_ded = float(yr_biz["mileage_ded"].sum()) if not yr_biz.empty else 0.0
+    yr_spent = float(yr_exp["amount"].sum()) if not yr_exp.empty else 0.0
+
+    # Active recurring write-offs annualized/pro-rated or one-time items in picked_year
+    yr_wo_total = 0.0
+    if writeoffs is not None and not writeoffs.empty:
+        active_wo = writeoffs[writeoffs["active"] == True]
+        for _, w in active_wo.iterrows():
+            amt = float(w["amount"])
+            freq = str(w["frequency"]).strip().lower()
+            if freq == "monthly":
+                yr_wo_total += amt * 12.0
+            elif freq == "weekly":
+                yr_wo_total += amt * 52.0
+            elif freq == "one_time":
+                w_dt = w.get("writeoff_date")
+                if isinstance(w_dt, date) and w_dt.year == picked_year:
+                    yr_wo_total += amt
+
+    yr_net_profit = yr_gross - yr_mileage_ded - yr_wo_total
+    yr_tax_est = calculate_tax_waterfall(
+        period_net_profit=yr_net_profit,
+        weeks_in_period=52.0,
+        state_code=tax_profile.get("state_code", "OH"),
+        state_rate_override=tax_profile.get("state_rate_override"),
+        city_rate=tax_profile.get("city_rate", 0.025),
+        filing_status=tax_profile.get("filing_status", "Married Filing Jointly"),
+        children_under_17=tax_profile.get("children_under_17", 0),
+        other_dependents=tax_profile.get("other_dependents", 0),
+        other_household_income=tax_profile.get("other_household_income", 0.0),
+    )["total_tax"]
+
+    y1, y2, y3, y4 = st.columns(4)
+    y1.metric(f"{picked_year} Gross Income", f"${yr_gross:,.2f}")
+    y2.metric(f"{picked_year} Business Miles", f"{yr_miles:,.1f} mi")
+    y3.metric(f"{picked_year} Logged Expenses", f"${yr_spent:,.2f}")
+    y4.metric(f"{picked_year} Est. Total Tax", f"${yr_tax_est:,.2f}")
+
+    monthly_rows = []
+    for m in range(1, 13):
+        m_biz = yr_biz[yr_biz["entry_date"].apply(lambda d: d.month) == m] if not yr_biz.empty else pd.DataFrame()
+        m_e = yr_exp[yr_exp["expense_date"].apply(lambda d: d.month) == m] if not yr_exp.empty else pd.DataFrame()
+        m_gross = float(m_biz["income"].sum()) if not m_biz.empty else 0.0
+        m_miles = float(m_biz["miles"].sum()) if not m_biz.empty else 0.0
+        m_ded = float(m_biz["mileage_ded"].sum()) if not m_biz.empty else 0.0
+        m_spend = float(m_e["amount"].sum()) if not m_e.empty else 0.0
+        if m_gross > 0 or m_miles > 0 or m_spend > 0:
+            monthly_rows.append(
+                {
+                    "Month": datetime(picked_year, m, 1).strftime("%B"),
+                    "Gross Income": m_gross,
+                    "Biz Miles": m_miles,
+                    "Mileage Ded.": m_ded,
+                    "Logged Expenses": m_spend,
+                }
+            )
+
+    if monthly_rows:
+        st.dataframe(
+            pd.DataFrame(monthly_rows).style.format(
+                {
+                    "Gross Income": "${:,.2f}",
+                    "Biz Miles": "{:,.1f}",
+                    "Mileage Ded.": "${:,.2f}",
+                    "Logged Expenses": "${:,.2f}",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
         )
+        
