@@ -20,7 +20,12 @@ SCHEDULE_TYPES = ["weekly", "specific_week", "per_period"]
 WRITEOFF_FREQUENCIES = ["monthly", "weekly", "one_time"]
 
 
-def _render_business_writeoffs_section(writeoffs: pd.DataFrame, sb=None) -> None:
+def render_business_settings_tab(
+    writeoffs: pd.DataFrame,
+    tax_profile: dict,
+    sb=None,
+) -> None:
+    """Business Mode Settings: Business Write-Offs & Tax Profile."""
     st.subheader("💼 Business Write-Offs (Schedule C Feed Only)")
     st.caption(
         "Schedule C and your tax waterfall pull exclusively from Business Mileage and Business Write-offs "
@@ -28,7 +33,11 @@ def _render_business_writeoffs_section(writeoffs: pd.DataFrame, sb=None) -> None
     )
 
     if writeoffs is not None and not writeoffs.empty:
-        cols = [c for c in ["id", "name", "amount", "frequency", "writeoff_date", "active"] if c in writeoffs.columns]
+        cols = [
+            c
+            for c in ["id", "name", "amount", "frequency", "writeoff_date", "active"]
+            if c in writeoffs.columns
+        ]
         st.dataframe(writeoffs[cols], use_container_width=True, hide_index=True)
 
         st.markdown("#### Edit a business write-off")
@@ -116,197 +125,7 @@ def _render_business_writeoffs_section(writeoffs: pd.DataFrame, sb=None) -> None
                 except Exception as exc:
                     st.error(f"Save failed: {exc}")
 
-
-def _render_categories_manager(categories_df: pd.DataFrame, sb=None) -> None:
-    st.subheader("🏷️ Categories & Subcategories")
-    st.caption(
-        "Only categories and subcategories saved here appear in your dropdowns. "
-        "Add a Main Category and Subcategory below."
-    )
-
-    if categories_df is not None and not categories_df.empty:
-        show_cols = [c for c in ["id", "category_name", "subcategory_name", "active"] if c in categories_df.columns]
-        st.dataframe(
-            categories_df[show_cols].rename(
-                columns={"category_name": "Main Category", "subcategory_name": "Subcategory"}
-            ),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        del_cat_id = st.selectbox(
-            "Remove a category/subcategory pair",
-            options=categories_df["id"].tolist(),
-            format_func=lambda i: (
-                f"{categories_df.loc[categories_df['id'] == i, 'category_name'].iloc[0]} → "
-                f"{categories_df.loc[categories_df['id'] == i, 'subcategory_name'].iloc[0]}"
-            ),
-            key="del_cat_pair_select",
-        )
-        if st.button("🗑️ Remove Category Pair", key="del_cat_pair_btn"):
-            try:
-                delete_expense_category(int(del_cat_id), sb=sb)
-                st.success("✅ Removed category pair.")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Could not remove (it may already have expenses linked): {exc}")
-    else:
-        st.info("No custom categories created yet. Add your first Main Category and Subcategory below.")
-
-    with st.form("add_category_pair_form", clear_on_submit=True):
-        c1, c2 = st.columns(2)
-        new_cat = c1.text_input("Main Category", placeholder="e.g. Groceries, Entertainment, Utility Bills")
-        new_sub = c2.text_input("Subcategory", placeholder="e.g. Meat & Proteins, Fast Food, Electric")
-        if st.form_submit_button("➕ Save Category & Subcategory"):
-            if not new_cat.strip() or not new_sub.strip():
-                st.error("❌ Enter both a Main Category and a Subcategory.")
-            else:
-                try:
-                    get_or_create_category(new_cat, new_sub, sb=sb)
-                    st.success(f"✅ Saved {new_cat.strip()} → {new_sub.strip()}")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not save category: {exc}")
-
-
-def _render_budget_bills_section(
-    budget_bills: pd.DataFrame,
-    categories_df: pd.DataFrame,
-    sb=None,
-) -> None:
-    st.subheader("🏠 Budgeted Items (Weekly / Period Targets)")
-    st.caption(
-        "Anchored to Monday–Sunday weeks (`weekly`, `specific_week` 1–4, or `per_period` split evenly). "
-        "Select from your saved Main Categories and Subcategories, or type a new one."
-    )
-
-    if budget_bills is not None and not budget_bills.empty:
-        bcols = [c for c in ["id", "name", "category", "subcategory_name", "amount", "schedule_type", "week_of_period", "active"] if c in budget_bills.columns]
-        st.dataframe(budget_bills[bcols], use_container_width=True, hide_index=True)
-
-        bill_ids = budget_bills["id"].tolist()
-        sel_bill_id = st.selectbox(
-            "Choose a budgeted item to edit or delete",
-            options=bill_ids,
-            format_func=lambda i: f"#{i} — {budget_bills.loc[budget_bills['id'] == i, 'name'].iloc[0]}",
-            key="edit_bill_select",
-        )
-        brow = budget_bills.loc[budget_bills["id"] == sel_bill_id].iloc[0]
-
-        with st.form("edit_budget_bill_form"):
-            b1, b2, b3 = st.columns(3)
-            b_name = b1.text_input("Item Name", value=str(brow["name"]))
-            b_cat = b2.text_input("Main Category", value=str(brow.get("category", "")))
-            b_sub = b3.text_input("Subcategory", value=str(brow.get("subcategory_name", "")))
-
-            b4, b5, b6, b7 = st.columns(4)
-            b_amt = b4.number_input("Budgeted Amount ($)", value=float(brow["amount"]), min_value=0.0, step=0.01)
-            cur_sched = str(brow.get("schedule_type", "weekly"))
-            b_sched = b5.selectbox(
-                "Schedule Type",
-                SCHEDULE_TYPES,
-                index=SCHEDULE_TYPES.index(cur_sched) if cur_sched in SCHEDULE_TYPES else 0,
-            )
-            b_wk = b6.number_input(
-                "Week of Period (1–4)",
-                min_value=1,
-                max_value=5,
-                value=int(brow.get("week_of_period", 1)),
-                step=1,
-            )
-            b_active = b7.checkbox("Active", value=bool(brow.get("active", True)))
-
-            c_save, c_del = st.columns(2)
-            if c_save.form_submit_button("💾 Save item changes"):
-                try:
-                    if b_cat.strip() and b_sub.strip():
-                        get_or_create_category(b_cat, b_sub, sb=sb)
-                    update_budget_bill(
-                        int(sel_bill_id),
-                        {
-                            "name": b_name.strip(),
-                            "category": b_cat.strip(),
-                            "subcategory_name": b_sub.strip(),
-                            "amount": float(b_amt),
-                            "schedule_type": b_sched,
-                            "week_of_period": int(b_wk),
-                            "active": bool(b_active),
-                        },
-                        sb=sb,
-                    )
-                    st.success(f"✅ Updated budgeted item #{sel_bill_id}")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not update item: {exc}")
-
-            if c_del.form_submit_button("🗑️ Delete item"):
-                try:
-                    delete_budget_bill(int(sel_bill_id), sb=sb)
-                    st.success(f"🗑️ Deleted item #{sel_bill_id}")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not delete item: {exc}")
-    else:
-        st.info("No budgeted items saved yet. Add one below.")
-
-    cat_df = categories_df if categories_df is not None and not categories_df.empty else pd.DataFrame()
-    if not cat_df.empty and "active" in cat_df.columns:
-        cat_df = cat_df[cat_df["active"] == True]
-
-    main_cats = sorted(cat_df["category_name"].dropna().unique().tolist()) if not cat_df.empty else []
-    main_opts = main_cats + ["➕ New Category"] if main_cats else ["➕ New Category"]
-    pick_main = st.selectbox("Main Category for Budgeted Item", options=main_opts, key="bill_main_cat_pick")
-
-    if pick_main == "➕ New Category":
-        n1, n2 = st.columns(2)
-        bill_cat_val = n1.text_input("New Main Category", key="bill_new_main_txt")
-        bill_sub_val = n2.text_input("Subcategory", key="bill_new_sub_for_cat_txt")
-    else:
-        bill_cat_val = pick_main
-        sub_list = sorted(
-            cat_df[cat_df["category_name"] == pick_main]["subcategory_name"].dropna().unique().tolist()
-        )
-        sub_opts = sub_list + ["➕ New Subcategory"] if sub_list else ["➕ New Subcategory"]
-        pick_sub = st.selectbox("Subcategory for Budgeted Item", options=sub_opts, key="bill_sub_cat_pick")
-        if pick_sub == "➕ New Subcategory":
-            bill_sub_val = st.text_input(f"New Subcategory under '{pick_main}'", key="bill_new_sub_txt")
-        else:
-            bill_sub_val = pick_sub
-
-    with st.form("add_budget_bill_form", clear_on_submit=True):
-        a1, a2, a3, a4 = st.columns(4)
-        new_bname = a1.text_input("Item Name", placeholder="e.g. Electric / Groceries Cap")
-        new_bamt = a2.number_input("Budgeted Amount ($)", min_value=0.0, step=0.01)
-        new_bsched = a3.selectbox("Schedule Type", SCHEDULE_TYPES)
-        new_bwk = a4.number_input("Week of Period (1–4)", min_value=1, max_value=5, value=1, step=1)
-
-        if st.form_submit_button("💾 Add budgeted item"):
-            if not new_bname.strip():
-                st.error("❌ Please enter an item name.")
-            elif not (bill_cat_val or "").strip() or not (bill_sub_val or "").strip():
-                st.error("❌ Please select or enter both Main Category and Subcategory.")
-            else:
-                try:
-                    get_or_create_category(bill_cat_val, bill_sub_val, sb=sb)
-                    insert_budget_bill(
-                        {
-                            "name": new_bname.strip(),
-                            "category": bill_cat_val.strip(),
-                            "subcategory_name": bill_sub_val.strip(),
-                            "amount": float(new_bamt),
-                            "schedule_type": new_bsched,
-                            "week_of_period": int(new_bwk),
-                            "active": True,
-                        },
-                        sb=sb,
-                    )
-                    st.success(f"✅ Added {new_bname.strip()} ({bill_cat_val.strip()} → {bill_sub_val.strip()})")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not save budgeted item: {exc}")
-
-
-def _render_tax_profile_section(tax_profile: dict, sb=None) -> None:
+    st.divider()
     st.subheader("🧾 Tax Profile Settings (Federal, State & City)")
     st.caption(
         "Customize filing status, dependents, state, and city/local tax % so weekly tax set-asides "
@@ -406,18 +225,201 @@ def _render_tax_profile_section(tax_profile: dict, sb=None) -> None:
                 st.warning(f"⚠️ Could not write to `user_tax_profiles` ({exc}). Applied for this session.")
 
 
-def render_settings_tab(
-    writeoffs: pd.DataFrame,
+def render_personal_settings_tab(
     budget_bills: pd.DataFrame,
-    tax_profile: dict,
     categories_df: pd.DataFrame | None = None,
     sb=None,
 ) -> None:
-    """Render Tab 4: Business Write-Offs, Categories, Budgeted Items & Tax Profile."""
-    _render_business_writeoffs_section(writeoffs, sb=sb)
+    """Personal Mode Settings: Categories/Subcategories & Budgeted Items."""
+    st.subheader("🏷️ Categories & Subcategories")
+    st.caption(
+        "Only categories and subcategories saved here appear in your dropdowns. "
+        "Add a Main Category and Subcategory below."
+    )
+
+    cat_df = categories_df if categories_df is not None else pd.DataFrame()
+    if not cat_df.empty:
+        show_cols = [c for c in ["id", "category_name", "subcategory_name", "active"] if c in cat_df.columns]
+        st.dataframe(
+            cat_df[show_cols].rename(
+                columns={"category_name": "Main Category", "subcategory_name": "Subcategory"}
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        del_cat_id = st.selectbox(
+            "Remove a category/subcategory pair",
+            options=cat_df["id"].tolist(),
+            format_func=lambda i: (
+                f"{cat_df.loc[cat_df['id'] == i, 'category_name'].iloc[0]} → "
+                f"{cat_df.loc[cat_df['id'] == i, 'subcategory_name'].iloc[0]}"
+            ),
+            key="del_cat_pair_select",
+        )
+        if st.button("🗑️ Remove Category Pair", key="del_cat_pair_btn"):
+            try:
+                delete_expense_category(int(del_cat_id), sb=sb)
+                st.success("✅ Removed category pair.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not remove (it may already have expenses linked): {exc}")
+    else:
+        st.info("No custom categories created yet. Add your first Main Category and Subcategory below.")
+
+    with st.form("add_category_pair_form", clear_on_submit=True):
+        c1, c2 = st.columns(2)
+        new_cat = c1.text_input("Main Category", placeholder="e.g. Groceries, Entertainment, Utility Bills")
+        new_sub = c2.text_input("Subcategory", placeholder="e.g. Meat & Proteins, Fast Food, Electric")
+        if st.form_submit_button("➕ Save Category & Subcategory"):
+            if not new_cat.strip() or not new_sub.strip():
+                st.error("❌ Enter both a Main Category and a Subcategory.")
+            else:
+                try:
+                    get_or_create_category(new_cat, new_sub, sb=sb)
+                    st.success(f"✅ Saved {new_cat.strip()} → {new_sub.strip()}")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not save category: {exc}")
+
     st.divider()
-    _render_categories_manager(categories_df if categories_df is not None else pd.DataFrame(), sb=sb)
-    st.divider()
-    _render_budget_bills_section(budget_bills, categories_df if categories_df is not None else pd.DataFrame(), sb=sb)
-    st.divider()
-    _render_tax_profile_section(tax_profile, sb=sb)
+    st.subheader("🏠 Budgeted Items (Weekly / Period Targets)")
+    st.caption(
+        "Anchored to Monday–Sunday weeks (`weekly`, `specific_week` 1–4, or `per_period` split evenly). "
+        "Select from your saved Main Categories and Subcategories, or type a new one."
+    )
+
+    if budget_bills is not None and not budget_bills.empty:
+        bcols = [
+            c
+            for c in [
+                "id",
+                "name",
+                "category",
+                "subcategory_name",
+                "amount",
+                "schedule_type",
+                "week_of_period",
+                "active",
+            ]
+            if c in budget_bills.columns
+        ]
+        st.dataframe(budget_bills[bcols], use_container_width=True, hide_index=True)
+
+        bill_ids = budget_bills["id"].tolist()
+        sel_bill_id = st.selectbox(
+            "Choose a budgeted item to edit or delete",
+            options=bill_ids,
+            format_func=lambda i: f"#{i} — {budget_bills.loc[budget_bills['id'] == i, 'name'].iloc[0]}",
+            key="edit_bill_select",
+        )
+        brow = budget_bills.loc[budget_bills["id"] == sel_bill_id].iloc[0]
+
+        with st.form("edit_budget_bill_form"):
+            b1, b2, b3 = st.columns(3)
+            b_name = b1.text_input("Item Name", value=str(brow["name"]))
+            b_cat = b2.text_input("Main Category", value=str(brow.get("category", "")))
+            b_sub = b3.text_input("Subcategory", value=str(brow.get("subcategory_name", "")))
+
+            b4, b5, b6, b7 = st.columns(4)
+            b_amt = b4.number_input("Budgeted Amount ($)", value=float(brow["amount"]), min_value=0.0, step=0.01)
+            cur_sched = str(brow.get("schedule_type", "weekly"))
+            b_sched = b5.selectbox(
+                "Schedule Type",
+                SCHEDULE_TYPES,
+                index=SCHEDULE_TYPES.index(cur_sched) if cur_sched in SCHEDULE_TYPES else 0,
+            )
+            b_wk = b6.number_input(
+                "Week of Period (1–4)",
+                min_value=1,
+                max_value=5,
+                value=int(brow.get("week_of_period", 1)),
+                step=1,
+            )
+            b_active = b7.checkbox("Active", value=bool(brow.get("active", True)))
+
+            c_save, c_del = st.columns(2)
+            if c_save.form_submit_button("💾 Save item changes"):
+                try:
+                    if b_cat.strip() and b_sub.strip():
+                        get_or_create_category(b_cat, b_sub, sb=sb)
+                    update_budget_bill(
+                        int(sel_bill_id),
+                        {
+                            "name": b_name.strip(),
+                            "category": b_cat.strip(),
+                            "subcategory_name": b_sub.strip(),
+                            "amount": float(b_amt),
+                            "schedule_type": b_sched,
+                            "week_of_period": int(b_wk),
+                            "active": bool(b_active),
+                        },
+                        sb=sb,
+                    )
+                    st.success(f"✅ Updated budgeted item #{sel_bill_id}")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not update item: {exc}")
+
+            if c_del.form_submit_button("🗑️ Delete item"):
+                try:
+                    delete_budget_bill(int(sel_bill_id), sb=sb)
+                    st.success(f"🗑️ Deleted item #{sel_bill_id}")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not delete item: {exc}")
+    else:
+        st.info("No budgeted items saved yet. Add one below.")
+
+    active_cats = cat_df[cat_df["active"] == True] if (not cat_df.empty and "active" in cat_df.columns) else cat_df
+    main_cats = sorted(active_cats["category_name"].dropna().unique().tolist()) if not active_cats.empty else []
+    main_opts = main_cats + ["➕ New Category"] if main_cats else ["➕ New Category"]
+    pick_main = st.selectbox("Main Category for Budgeted Item", options=main_opts, key="bill_main_cat_pick")
+
+    if pick_main == "➕ New Category":
+        n1, n2 = st.columns(2)
+        bill_cat_val = n1.text_input("New Main Category", key="bill_new_main_txt")
+        bill_sub_val = n2.text_input("Subcategory", key="bill_new_sub_for_cat_txt")
+    else:
+        bill_cat_val = pick_main
+        sub_list = sorted(
+            active_cats[active_cats["category_name"] == pick_main]["subcategory_name"].dropna().unique().tolist()
+        )
+        sub_opts = sub_list + ["➕ New Subcategory"] if sub_list else ["➕ New Subcategory"]
+        pick_sub = st.selectbox("Subcategory for Budgeted Item", options=sub_opts, key="bill_sub_cat_pick")
+        if pick_sub == "➕ New Subcategory":
+            bill_sub_val = st.text_input(f"New Subcategory under '{pick_main}'", key="bill_new_sub_txt")
+        else:
+            bill_sub_val = pick_sub
+
+    with st.form("add_budget_bill_form", clear_on_submit=True):
+        a1, a2, a3, a4 = st.columns(4)
+        new_bname = a1.text_input("Item Name", placeholder="e.g. Electric / Groceries Cap")
+        new_bamt = a2.number_input("Budgeted Amount ($)", min_value=0.0, step=0.01)
+        new_bsched = a3.selectbox("Schedule Type", SCHEDULE_TYPES)
+        new_bwk = a4.number_input("Week of Period (1–4)", min_value=1, max_value=5, value=1, step=1)
+
+        if st.form_submit_button("💾 Add budgeted item"):
+            if not new_bname.strip():
+                st.error("❌ Please enter an item name.")
+            elif not (bill_cat_val or "").strip() or not (bill_sub_val or "").strip():
+                st.error("❌ Please select or enter both Main Category and Subcategory.")
+            else:
+                try:
+                    get_or_create_category(bill_cat_val, bill_sub_val, sb=sb)
+                    insert_budget_bill(
+                        {
+                            "name": new_bname.strip(),
+                            "category": bill_cat_val.strip(),
+                            "subcategory_name": bill_sub_val.strip(),
+                            "amount": float(new_bamt),
+                            "schedule_type": new_bsched,
+                            "week_of_period": int(new_bwk),
+                            "active": True,
+                        },
+                        sb=sb,
+                    )
+                    st.success(f"✅ Added {new_bname.strip()} ({bill_cat_val.strip()} → {bill_sub_val.strip()})")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not save budgeted item: {exc}")
