@@ -4,6 +4,8 @@ from data.supabase_repo import (
     get_supabase_client,
     load_budget_bills,
     load_entries,
+    load_expense_categories,
+    load_personal_expenses,
     load_tax_profile,
     load_writeoffs,
 )
@@ -18,7 +20,9 @@ st.title("🚗 Gig Income, Tax & Budget Tracker")
 sb = get_supabase_client()
 entries = load_entries(sb=sb)
 writeoffs = load_writeoffs(sb=sb)
-budget_bills = load_budget_bills(sb=sb)
+budget_bills = load_budget_tab_bills = load_budget_bills(sb=sb)
+categories_df = load_expense_categories(sb=sb)
+personal_expenses = load_personal_expenses(sb=sb)
 
 tax_profile = load_tax_profile(sb=sb)
 if "local_tax_profile_override" in st.session_state:
@@ -36,7 +40,12 @@ tab_entry, tab_view, tab_budget, tab_settings = st.tabs(
 )
 
 with tab_entry:
-    render_entry_tab(entries=entries, last_odo=last_odo, sb=sb)
+    render_entry_tab(
+        entries=entries,
+        last_odo=last_odo,
+        categories_df=categories_df,
+        sb=sb,
+    )
 
 with tab_view:
     render_breakdown_tab(entries=entries, writeoffs=writeoffs, tax_profile=tax_profile, sb=sb)
@@ -47,6 +56,7 @@ with tab_budget:
         writeoffs=writeoffs,
         budget_bills=budget_bills,
         tax_profile=tax_profile,
+        personal_expenses=personal_expenses,
     )
 
 with tab_settings:
@@ -54,6 +64,6 @@ with tab_settings:
         writeoffs=writeoffs,
         budget_bills=budget_bills,
         tax_profile=tax_profile,
+        categories_df=categories_df,
         sb=sb,
     )
-    
