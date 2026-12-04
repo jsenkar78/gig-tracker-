@@ -1,14 +1,11 @@
 from datetime import date, timedelta
-from typing import Any
-import numpy as np
 import pandas as pd
 import streamlit as st
-from supabase import Client, ClientOptions, create_client
+from supabase import Client, create_client
 
 from config.irs_rules import get_mileage_rate
 
-
-DEFAULT_TAX_PROFILE: dict[str, Any] = {
+DEFAULT_TAX_PROFILE: dict = {
     "id": 1,
     "state_code": "OH",
     "state_rate_override": None,
@@ -20,202 +17,241 @@ DEFAULT_TAX_PROFILE: dict[str, Any] = {
 }
 
 
-def monday_of_week(d: date) -> date:
+@st.cache_resource
+def get_supabase_client() -> Client:
+    """Create and cache the Supabase client from Streamlit secrets."""
+    return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+
+
+def _week_start_monday(d: date) -> date:
     return d - timedelta(days=d.weekday())
 
 
-def get_supabase_client() -> Client:
-    """Create a Supabase client using Streamlit secrets."""
-    return create_client(
-        st.secrets["SUPABASE_URL"],
-        st.secrets["SUPABASE_KEY"],
-        options=ClientOptions(
-            schema="public",
-            auto_refresh_token=False,
-            persist_session=False,
-        ),
-    )
-
-
 def load_entries(sb: Client | None = None) -> pd.DataFrame:
-    """Safely load and normalize existing gig tracker entries."""
     client = sb or get_supabase_client()
     res = client.table("entries").select("*").order("entry_date").order("id").execute()
-    df = pd.DataFrame(res.data or [])
+    df = pd.DataFrame(res.data)
     if df.empty:
-        return pd.DataFrame(
-            columns=[
-                "id",
-                "entry_date",
-                "entry_type",
-                "platform",
-                "income",
-                "odo_start",
-                "odo_end",
-                "miles",
-                "hours_worked",
-                "notes",
-                "week_start",
-                "rate",
-                "mileage_ded",
-                "taxable_profit",
-            ]
-        )
+        return df
 
     df["entry_date"] = pd.to_datetime(df["entry_date"]).dt.date
-
-    if "odo_start" not in df.columns:
-        df["odo_start"] = 0.0
-    if "odo_end" not in df.columns:
-        df["odo_end"] = df["odo_start"]
-    df["odo_start"] = pd.to_numeric(df["odo_start"], errors="coerce").fillna(0.0)
-    df["odo_end"] = pd.to_numeric(df["odo_end"], errors="coerce").fillna(0.0)
-
-    if "miles" not in df.columns:
-        df["miles"] = df["odo_end"] - df["odo_start"]
-    else:
-        computed_miles = df["odo_end"] - df["odo_start"]
-        df["miles"] = pd.to_numeric(df["miles"], errors="coerce").fillna(computed_miles)
-
-    if "income" not in df.columns:
-        df["income"] = 0.0
-    df["income"] = pd.to_numeric(df["income"], errors="coerce").fillna(0.0)
-
     if "entry_type" not in df.columns:
         df["entry_type"] = "Business"
-    df["entry_type"] = df["entry_type"].fillna("Business").astype(str)
-
-    if "platform" not in df.columns:
-        df["platform"] = "Other"
-    df["platform"] = df["platform"].fillna("Other").astype(str)
+    else:
+        df["entry_type"] = df["entry_type"].fillna("Business")
 
     if "hours_worked" not in df.columns:
         df["hours_worked"] = 0.0
-    df["hours_worked"] = pd.to_numeric(df["hours_worked"], errors="coerce").fillna(0.0)
+    else:
+        df["hours_worked"] = pd.to_numeric(df["hours_worked"], errors="coerce").fillna(0.0)
 
-    if "notes" not in df.columns:
-        df["notes"] = ""
-    df["notes"] = df["notes"].fillna("").astype(str)
+    df["income"] = pd.to_numeric(df["income"], errors="coerce").fillna(0.0)
+    df["odo_start"] = pd.to_numeric(df["odo_start"], errors="coerce").fillna(0.0)
+    df["odo_end"] = pd.to_numeric(df["odo_end"], errors="coerce").fillna(0.0)
+    df["miles"] = (df["odo_end"] - df["odo_start"]).clip(lower=0.0)
 
-    df["week_start"] = df["entry_date"].apply(monday_of_week)
-    df["rate"] = df["entry_date"].apply(get_mileage_rate)
-
-    is_business = df["entry_type"] == "Business"
-    df["mileage_ded"] = np.where(is_business, df["miles"] * df["rate"], 0.0)
-    df["taxable_profit"] = np.where(is_business, df["income"] - df["mileage_ded"], 0.0)
-
+    is_biz = df["entry_type"] == "Business"
+    df["rate"] = df["entry_date"].apply(get_mileage_rate).where(is_biz, 0.0)
+    df["mileage_ded"] = (df["miles"] * df["rate"]).round(2)
+    df["taxable_profit"] = (df["income"] - df["mileage_ded"]).round(2)
+    df["week_start"] = df["entry_date"].apply(_week_start_monday)
     return df
 
 
-def insert_entry(payload: dict[str, Any], sb: Client | None = None) -> None:
+def insert_entry(payload: dict, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
     client.table("entries").insert(payload).execute()
 
 
-def update_entry(entry_id: int, payload: dict[str, Any], sb: Client | None = None) -> None:
+def update_entry(entry_id: int, payload: dict, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
-    client.table("entries").update(payload).eq("id", int(entry_id)).execute()
+    client.table("entries").update(payload).eq("id", entry_id).execute()
 
 
 def delete_entry(entry_id: int, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
-    client.table("entries").delete().eq("id", int(entry_id)).execute()
+    client.table("entries").delete().eq("id", entry_id).execute()
 
+
+# ---------------- BUSINESS WRITE-OFFS (SCHEDULE C FEED ONLY) ---------------- #
 
 def load_writeoffs(sb: Client | None = None) -> pd.DataFrame:
-    """Load recurring business write-offs from existing writeoffs table."""
     client = sb or get_supabase_client()
     res = client.table("writeoffs").select("*").order("id").execute()
-    df = pd.DataFrame(res.data or [])
-    if df.empty:
-        return pd.DataFrame(columns=["id", "name", "amount", "frequency", "active"])
-
-    df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
-    df["frequency"] = df["frequency"].fillna("monthly").astype(str)
-    if "active" not in df.columns:
-        df["active"] = True
-    df["active"] = df["active"].fillna(True).astype(bool)
+    df = pd.DataFrame(res.data)
+    if not df.empty:
+        df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
+        if "writeoff_date" in df.columns:
+            df["writeoff_date"] = pd.to_datetime(df["writeoff_date"], errors="coerce").dt.date
+        else:
+            df["writeoff_date"] = date.today()
     return df
 
 
-def insert_writeoff(payload: dict[str, Any], sb: Client | None = None) -> None:
+def insert_writeoff(payload: dict, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
     client.table("writeoffs").insert(payload).execute()
 
 
-def update_writeoff(writeoff_id: int, payload: dict[str, Any], sb: Client | None = None) -> None:
+def update_writeoff(writeoff_id: int, payload: dict, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
-    client.table("writeoffs").update(payload).eq("id", int(writeoff_id)).execute()
+    client.table("writeoffs").update(payload).eq("id", writeoff_id).execute()
 
 
 def delete_writeoff(writeoff_id: int, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
-    client.table("writeoffs").delete().eq("id", int(writeoff_id)).execute()
+    client.table("writeoffs").delete().eq("id", writeoff_id).execute()
 
 
-def load_tax_profile(sb: Client | None = None) -> dict[str, Any]:
-    """Load user_tax_profiles row if present; safely fall back to defaults."""
+# ---------------- USER-DEFINED CATEGORIES & SUBCATEGORIES ---------------- #
+
+def load_expense_categories(sb: Client | None = None) -> pd.DataFrame:
     client = sb or get_supabase_client()
     try:
-        res = client.table("user_tax_profiles").select("*").order("id").limit(1).execute()
-        if res.data:
-            merged = dict(DEFAULT_TAX_PROFILE)
-            merged.update({k: v for k, v in res.data[0].items() if v is not None})
-            return merged
+        res = (
+            client.table("expense_categories")
+            .select("*")
+            .order("category_name")
+            .order("subcategory_name")
+            .execute()
+        )
+        return pd.DataFrame(res.data)
     except Exception:
-        pass
-    return dict(DEFAULT_TAX_PROFILE)
+        return pd.DataFrame()
 
 
-def save_tax_profile(profile: dict[str, Any], sb: Client | None = None) -> None:
-    """Upsert user_tax_profiles row #1."""
+def get_or_create_category(
+    category_name: str,
+    subcategory_name: str,
+    sb: Client | None = None,
+) -> int:
+    """Look up an existing (category_name, subcategory_name) pair or create and save it."""
     client = sb or get_supabase_client()
-    payload = {
-        "id": int(profile.get("id", 1)),
-        "state_code": str(profile.get("state_code", "OH")).upper(),
-        "state_rate_override": profile.get("state_rate_override"),
-        "city_rate": float(profile.get("city_rate", 0.025)),
-        "filing_status": str(profile.get("filing_status", "Married Filing Jointly")),
-        "children_under_17": int(profile.get("children_under_17", 0)),
-        "other_dependents": int(profile.get("other_dependents", 0)),
-        "other_household_income": float(profile.get("other_household_income", 0.0)),
-    }
-    client.table("user_tax_profiles").upsert(payload, on_conflict="id").execute()
+    cat_clean = category_name.strip()
+    sub_clean = subcategory_name.strip() or "General"
 
+    existing = (
+        client.table("expense_categories")
+        .select("id, active")
+        .ilike("category_name", cat_clean)
+        .ilike("subcategory_name", sub_clean)
+        .limit(1)
+        .execute()
+    )
+    if existing.data:
+        row = existing.data[0]
+        if not row.get("active", True):
+            client.table("expense_categories").update({"active": True}).eq("id", row["id"]).execute()
+        return int(row["id"])
+
+    inserted = (
+        client.table("expense_categories")
+        .insert(
+            {
+                "category_name": cat_clean,
+                "subcategory_name": sub_clean,
+                "active": True,
+            }
+        )
+        .execute()
+    )
+    return int(inserted.data[0]["id"])
+
+
+def delete_expense_category(category_id: int, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    client.table("expense_categories").delete().eq("id", category_id).execute()
+
+
+# ---------------- UNIFIED OUTGOING EXPENSES ---------------- #
+
+def load_personal_expenses(sb: Client | None = None) -> pd.DataFrame:
+    client = sb or get_supabase_client()
+    try:
+        res = (
+            client.table("personal_expenses")
+            .select("*, expense_categories(category_name, subcategory_name)")
+            .order("expense_date", desc=True)
+            .order("id", desc=True)
+            .execute()
+        )
+        df = pd.DataFrame(res.data)
+        if df.empty:
+            return df
+
+        df["expense_date"] = pd.to_datetime(df["expense_date"]).dt.date
+        df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
+        df["week_start"] = df["expense_date"].apply(_week_start_monday)
+        df["category_name"] = df["expense_categories"].apply(
+            lambda x: x.get("category_name", "Uncategorized") if isinstance(x, dict) else "Uncategorized"
+        )
+        df["subcategory_name"] = df["expense_categories"].apply(
+            lambda x: x.get("subcategory_name", "General") if isinstance(x, dict) else "General"
+        )
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def insert_personal_expense(payload: dict, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    client.table("personal_expenses").insert(payload).execute()
+
+
+def delete_personal_expense(expense_id: int, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    client.table("personal_expenses").delete().eq("id", expense_id).execute()
+
+
+# ---------------- PLANNED BUDGET BILLS ---------------- #
 
 def load_budget_bills(sb: Client | None = None) -> pd.DataFrame:
-    """Load personal weekly/period budget bills if table exists; safely fall back to empty DataFrame."""
     client = sb or get_supabase_client()
     try:
         res = client.table("budget_bills").select("*").order("id").execute()
-        df = pd.DataFrame(res.data or [])
-        if df.empty:
-            return pd.DataFrame(
-                columns=["id", "name", "category", "amount", "schedule_type", "week_of_period", "active"]
-            )
-        df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
-        df["schedule_type"] = df["schedule_type"].fillna("weekly").astype(str)
-        df["week_of_period"] = pd.to_numeric(df.get("week_of_period", 1), errors="coerce").fillna(1).astype(int)
-        df["active"] = df.get("active", True)
-        df["active"] = pd.Series(df["active"]).fillna(True).astype(bool)
+        df = pd.DataFrame(res.data)
+        if not df.empty:
+            df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
+            if "subcategory_name" not in df.columns:
+                df["subcategory_name"] = ""
         return df
     except Exception:
-        return pd.DataFrame(
-            columns=["id", "name", "category", "amount", "schedule_type", "week_of_period", "active"]
-        )
+        return pd.DataFrame()
 
 
-def insert_budget_bill(payload: dict[str, Any], sb: Client | None = None) -> None:
+def insert_budget_bill(payload: dict, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
     client.table("budget_bills").insert(payload).execute()
 
 
-def update_budget_bill(bill_id: int, payload: dict[str, Any], sb: Client | None = None) -> None:
+def update_budget_bill(bill_id: int, payload: dict, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
-    client.table("budget_bills").update(payload).eq("id", int(bill_id)).execute()
+    client.table("budget_bills").update(payload).eq("id", bill_id).execute()
 
 
 def delete_budget_bill(bill_id: int, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
-    client.table("budget_bills").delete().eq("id", int(bill_id)).execute()
-  
+    client.table("budget_bills").delete().eq("id", bill_id).execute()
+
+
+# ---------------- TAX PROFILE ---------------- #
+
+def load_tax_profile(sb: Client | None = None) -> dict:
+    client = sb or get_supabase_client()
+    profile = dict(DEFAULT_TAX_PROFILE)
+    try:
+        res = client.table("user_tax_profiles").select("*").eq("id", 1).limit(1).execute()
+        if res.data:
+            row = res.data[0]
+            profile.update({k: v for k, v in row.items() if v is not None or k == "state_rate_override"})
+    except Exception:
+        pass
+    return profile
+
+
+def save_tax_profile(payload: dict, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    row = dict(DEFAULT_TAX_PROFILE)
+    row.update(payload)
+    row["id"] = 1
+    client.table("user_tax_profiles").upsert(row).execute()
