@@ -73,8 +73,6 @@ def delete_entry(entry_id: int, sb: Client | None = None) -> None:
     client.table("entries").delete().eq("id", entry_id).execute()
 
 
-# ---------------- BUSINESS WRITE-OFFS (SCHEDULE C FEED ONLY) ---------------- #
-
 def load_writeoffs(sb: Client | None = None) -> pd.DataFrame:
     client = sb or get_supabase_client()
     res = client.table("writeoffs").select("*").order("id").execute()
@@ -102,8 +100,6 @@ def delete_writeoff(writeoff_id: int, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
     client.table("writeoffs").delete().eq("id", writeoff_id).execute()
 
-
-# ---------------- USER-DEFINED CATEGORIES & SUBCATEGORIES ---------------- #
 
 def load_expense_categories(sb: Client | None = None) -> pd.DataFrame:
     client = sb or get_supabase_client()
@@ -163,8 +159,6 @@ def delete_expense_category(category_id: int, sb: Client | None = None) -> None:
     client.table("expense_categories").delete().eq("id", category_id).execute()
 
 
-# ---------------- UNIFIED OUTGOING EXPENSES ---------------- #
-
 def load_personal_expenses(sb: Client | None = None) -> pd.DataFrame:
     client = sb or get_supabase_client()
     try:
@@ -203,7 +197,34 @@ def delete_personal_expense(expense_id: int, sb: Client | None = None) -> None:
     client.table("personal_expenses").delete().eq("id", expense_id).execute()
 
 
-# ---------------- PLANNED BUDGET BILLS ---------------- #
+def load_account_inflows(sb: Client | None = None) -> pd.DataFrame:
+    client = sb or get_supabase_client()
+    try:
+        res = (
+            client.table("account_inflows")
+            .select("*")
+            .order("inflow_date", desc=True)
+            .order("id", desc=True)
+            .execute()
+        )
+        df = pd.DataFrame(res.data)
+        if not df.empty:
+            df["inflow_date"] = pd.to_datetime(df["inflow_date"]).dt.date
+            df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def insert_account_inflow(payload: dict, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    client.table("account_inflows").insert(payload).execute()
+
+
+def delete_account_inflow(inflow_id: int, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    client.table("account_inflows").delete().eq("id", inflow_id).execute()
+
 
 def load_budget_bills(sb: Client | None = None) -> pd.DataFrame:
     client = sb or get_supabase_client()
@@ -233,8 +254,6 @@ def delete_budget_bill(bill_id: int, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
     client.table("budget_bills").delete().eq("id", bill_id).execute()
 
-
-# ---------------- TAX PROFILE ---------------- #
 
 def load_tax_profile(sb: Client | None = None) -> dict:
     client = sb or get_supabase_client()
