@@ -16,8 +16,9 @@ def render_budget_tab(
     budget_bills: pd.DataFrame,
     tax_profile: dict,
     personal_expenses: pd.DataFrame | None = None,
+    account_inflows: pd.DataFrame | None = None,
 ) -> None:
-    """Render Budget vs. Actual Spending Report & Category -> Subcategory Drill-Down."""
+    """Render Personal Budget, Category Drill-Down & Checking Account Reconciliation."""
     st.subheader("💰 Budget vs. Actual Spending & Variance Report")
     st.caption(
         "Anchored to Monday–Sunday weeks. Compares your budgeted targets against actual logged spending. "
@@ -25,8 +26,10 @@ def render_budget_tab(
     )
 
     exp_df = personal_expenses if personal_expenses is not None else pd.DataFrame()
-    if entries.empty and exp_df.empty:
-        st.info("Log entries or expenses first to view budget vs. actual variance.")
+    inf_df = account_inflows if account_inflows is not None else pd.DataFrame()
+
+    if entries.empty and exp_df.empty and inf_df.empty:
+        st.info("Log entries, deposits, or expenses first to view budget vs. actual variance.")
         return
 
     date_pool: list[date] = []
@@ -34,6 +37,8 @@ def render_budget_tab(
         date_pool.extend(entries["entry_date"].tolist())
     if not exp_df.empty and "expense_date" in exp_df.columns:
         date_pool.extend(exp_df["expense_date"].tolist())
+    if not inf_df.empty and "inflow_date" in inf_df.columns:
+        date_pool.extend(inf_df["inflow_date"].tolist())
 
     months_available = sorted({(d.year, d.month) for d in date_pool}, reverse=True)
     month_labels = [datetime(y, m, 1).strftime("%B %Y") for y, m in months_available]
@@ -140,7 +145,7 @@ def render_budget_tab(
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Budgeted Target", f"${period_summary['total_necessities']:,.2f}")
     m2.metric("Actual Spent", f"${period_summary['total_actual_spent']:,.2f}")
-    m3.metric("Gross Earned", f"${period_summary['total_gross']:,.2f}")
+    m3.metric("Gig Earned", f"${period_summary['total_gross']:,.2f}")
     m4.metric(
         "Budget vs. Actual",
         f"${period_summary['total_variance']:+,.2f}",
@@ -161,7 +166,7 @@ def render_budget_tab(
                 "Actual Spent": f"${r['actual_spent']:,.2f}",
                 "Variance": f"${var_val:+,.2f}",
                 "Status": status_label,
-                "Gross Earned": f"${r['actual_gross']:,.2f}",
+                "Gig Earned": f"${r['actual_gross']:,.2f}",
                 "Est. Tax": f"-${r['actual_tax']:,.2f}",
                 "Net Cash Left": f"${r['net_cash_after_outflow']:+,.2f}",
             }
@@ -172,7 +177,7 @@ def render_budget_tab(
     st.divider()
     st.subheader(f"🗂️ {picked_label} — Spending by Category & Subcategory")
     if month_exp.empty:
-        st.info("No expenses logged for this month yet. Add expenses in the ➕ tab.")
+        st.info("No expenses logged for this month yet.")
     else:
         cat_summary = (
             month_exp.groupby(["category_name", "subcategory_name"], as_index=False)["amount"]
@@ -208,7 +213,7 @@ def render_budget_tab(
         )
 
     st.divider()
-    st.subheader(f"📅 {picked_year} Full-Year / Year-to-Date Roll-Up")
+    st.subheader(f"🏦 {picked_year} Checking Account Ledger & Full-Year Roll-Up")
 
     yr_entries = (
         entries[entries["entry_date"].apply(lambda d: d.year) == picked_year].copy()
@@ -220,64 +225,49 @@ def render_budget_tab(
         if not exp_df.empty
         else pd.DataFrame()
     )
+    yr_inf = (
+        inf_df[inf_df["inflow_date"].apply(lambda d: d.year) == picked_year].copy()
+        if not inf_df.empty
+        else pd.DataFrame()
+    )
 
     yr_biz = yr_entries[yr_entries["entry_type"] == "Business"] if not yr_entries.empty else pd.DataFrame()
-    yr_gross = float(yr_biz["income"].sum()) if not yr_biz.empty else 0.0
-    yr_miles = float(yr_biz["miles"].sum()) if not yr_biz.empty else 0.0
-    yr_mileage_ded = float(yr_biz["mileage_ded"].sum()) if not yr_biz.empty else 0.0
-    yr_spent = float(yr_exp["amount"].sum()) if not yr_exp.empty else 0.0
-
-    # Active recurring write-offs annualized or one-time items in picked_year
-    yr_wo_total = 0.0
-    if writeoffs is not None and not writeoffs.empty:
-        active_wo = writeoffs[writeoffs["active"] == True]
-        for _, w in active_wo.iterrows():
-            amt = float(w["amount"])
-            freq = str(w["frequency"]).strip().lower()
-            if freq == "monthly":
-                yr_wo_total += amt * 12.0
-            elif freq == "weekly":
-                yr_wo_total += amt * 52.0
-            elif freq == "one_time":
-                w_dt = w.get("writeoff_date")
-                if isinstance(w_dt, date) and w_dt.year == picked_year:
-                    yr_wo_total += amt
-
-    yr_net_profit = yr_gross - yr_mileage_ded - yr_wo_total
-    yr_tax_est = calculate_tax_waterfall(
-        period_net_profit=yr_net_profit,
-        weeks_in_period=52.0,
-        state_code=tax_profile.get("state_code", "OH"),
-        state_rate_override=tax_profile.get("state_rate_override"),
-        city_rate=tax_profile.get("city_rate", 0.025),
-        filing_status=tax_profile.get("filing_status", "Married Filing Jointly"),
-        children_under_17=tax_profile.get("children_under_17", 0),
-        other_dependents=tax_profile.get("other_dependents", 0),
-        other_household_income=tax_profile.get("other_household_income", 0.0),
-    )["total_tax"]
+    yr_gig_inflow = float(yr_biz["income"].sum()) if not yr_biz.empty else 0.0
+    yr_other_inflow = float(yr_inf["amount"].sum()) if not yr_inf.empty else 0.0
+    yr_total_inflow = yr_gig_inflow + yr_other_inflow
+    yr_total_outflow = float(yr_exp["amount"].sum()) if not yr_exp.empty else 0.0
+    reconciled_balance = yr_total_inflow - yr_total_outflow
 
     y1, y2, y3, y4 = st.columns(4)
-    y1.metric(f"{picked_year} Gross Income", f"${yr_gross:,.2f}")
-    y2.metric(f"{picked_year} Business Miles", f"{yr_miles:,.1f} mi")
-    y3.metric(f"{picked_year} Logged Expenses", f"${yr_spent:,.2f}")
-    y4.metric(f"{picked_year} Est. Total Tax", f"${yr_tax_est:,.2f}")
+    y1.metric(f"{picked_year} Gig Deposits", f"${yr_gig_inflow:,.2f}")
+    y2.metric(f"{picked_year} Opening + Non-Taxable", f"${yr_other_inflow:,.2f}")
+    y3.metric(f"{picked_year} Total Outflows", f"${yr_total_outflow:,.2f}")
+    y4.metric(f"{picked_year} Reconciled Balance", f"${reconciled_balance:,.2f}")
 
     monthly_rows = []
+    running_bal = 0.0
     for m in range(1, 13):
         m_biz = yr_biz[yr_biz["entry_date"].apply(lambda d: d.month) == m] if not yr_biz.empty else pd.DataFrame()
+        m_i = yr_inf[yr_inf["inflow_date"].apply(lambda d: d.month) == m] if not yr_inf.empty else pd.DataFrame()
         m_e = yr_exp[yr_exp["expense_date"].apply(lambda d: d.month) == m] if not yr_exp.empty else pd.DataFrame()
-        m_gross = float(m_biz["income"].sum()) if not m_biz.empty else 0.0
-        m_miles = float(m_biz["miles"].sum()) if not m_biz.empty else 0.0
-        m_ded = float(m_biz["mileage_ded"].sum()) if not m_biz.empty else 0.0
-        m_spend = float(m_e["amount"].sum()) if not m_e.empty else 0.0
-        if m_gross > 0 or m_miles > 0 or m_spend > 0:
+
+        m_gig = float(m_biz["income"].sum()) if not m_biz.empty else 0.0
+        m_other = float(m_i["amount"].sum()) if not m_i.empty else 0.0
+        m_in = m_gig + m_other
+        m_out = float(m_e["amount"].sum()) if not m_e.empty else 0.0
+        m_net = m_in - m_out
+        running_bal += m_net
+
+        if m_in > 0 or m_out > 0:
             monthly_rows.append(
                 {
                     "Month": datetime(picked_year, m, 1).strftime("%B"),
-                    "Gross Income": m_gross,
-                    "Biz Miles": m_miles,
-                    "Mileage Ded.": m_ded,
-                    "Logged Expenses": m_spend,
+                    "Gig Income": m_gig,
+                    "Other / Opening": m_other,
+                    "Total Inflow": m_in,
+                    "Total Outflow": m_out,
+                    "Net Change": m_net,
+                    "Running Balance": running_bal,
                 }
             )
 
@@ -285,12 +275,14 @@ def render_budget_tab(
         st.dataframe(
             pd.DataFrame(monthly_rows).style.format(
                 {
-                    "Gross Income": "${:,.2f}",
-                    "Biz Miles": "{:,.1f}",
-                    "Mileage Ded.": "${:,.2f}",
-                    "Logged Expenses": "${:,.2f}",
+                    "Gig Income": "${:,.2f}",
+                    "Other / Opening": "${:,.2f}",
+                    "Total Inflow": "${:,.2f}",
+                    "Total Outflow": "${:,.2f}",
+                    "Net Change": "${:+,.2f}",
+                    "Running Balance": "${:,.2f}",
                 }
             ),
             use_container_width=True,
             hide_index=True,
-        )
+    )
