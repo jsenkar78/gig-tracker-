@@ -2,6 +2,7 @@ import streamlit as st
 
 from data.supabase_repo import (
     get_supabase_client,
+    load_account_inflows,
     load_budget_bills,
     load_entries,
     load_expense_categories,
@@ -12,17 +13,43 @@ from data.supabase_repo import (
 from ui.tab_breakdown import render_breakdown_tab
 from ui.tab_budget import render_budget_tab
 from ui.tab_entry import render_entry_tab
-from ui.tab_settings import render_settings_tab
+from ui.tab_settings import (
+    render_business_settings_tab,
+    render_personal_settings_tab,
+)
 
-st.set_page_config(page_title="Gig Tracker", page_icon="🚗", layout="wide")
-st.title("🚗 Gig Income, Tax & Budget Tracker")
+st.set_page_config(page_title="Gig & Personal Ledger", page_icon="🚗", layout="wide")
+st.title("🚗 Personal Bank Ledger & Business Tax Tracker")
+
+if "workspace" not in st.session_state:
+    st.session_state["workspace"] = "Personal"
+
+b_col1, b_col2 = st.columns(2)
+if b_col1.button(
+    "🏠 Personal & Bank Ledger",
+    type="primary" if st.session_state["workspace"] == "Personal" else "secondary",
+    use_container_width=True,
+):
+    st.session_state["workspace"] = "Personal"
+    st.rerun()
+
+if b_col2.button(
+    "🚗 Business & Taxes",
+    type="primary" if st.session_state["workspace"] == "Business" else "secondary",
+    use_container_width=True,
+):
+    st.session_state["workspace"] = "Business"
+    st.rerun()
+
+st.divider()
 
 sb = get_supabase_client()
 entries = load_entries(sb=sb)
 writeoffs = load_writeoffs(sb=sb)
-budget_bills = load_budget_tab_bills = load_budget_bills(sb=sb)
+budget_bills = load_budget_bills(sb=sb)
 categories_df = load_expense_categories(sb=sb)
 personal_expenses = load_personal_expenses(sb=sb)
+account_inflows = load_account_inflows(sb=sb)
 
 tax_profile = load_tax_profile(sb=sb)
 if "local_tax_profile_override" in st.session_state:
@@ -30,40 +57,59 @@ if "local_tax_profile_override" in st.session_state:
 
 last_odo = float(entries.sort_values("entry_date").iloc[-1]["odo_end"]) if not entries.empty else 0.0
 
-tab_entry, tab_view, tab_budget, tab_settings = st.tabs(
-    [
-        "➕ Add Entry",
-        "📊 View / Weekly Breakdown",
-        "💰 Weekly Budget & Variance",
-        "⚙️ Write-offs, Bills & Tax Profile",
-    ]
-)
-
-with tab_entry:
-    render_entry_tab(
-        entries=entries,
-        last_odo=last_odo,
-        categories_df=categories_df,
-        sb=sb,
+if st.session_state["workspace"] == "Personal":
+    tab_p_entry, tab_p_budget, tab_p_settings = st.tabs(
+        [
+            "➕ Log Drives, Deposits & Expenses",
+            "🏦 Checking Ledger & Budget",
+            "🏷️ Categories & Budget Setup",
+        ]
     )
 
-with tab_view:
-    render_breakdown_tab(entries=entries, writeoffs=writeoffs, tax_profile=tax_profile, sb=sb)
+    with tab_p_entry:
+        render_entry_tab(
+            entries=entries,
+            last_odo=last_odo,
+            categories_df=categories_df,
+            sb=sb,
+        )
 
-with tab_budget:
-    render_budget_tab(
-        entries=entries,
-        writeoffs=writeoffs,
-        budget_bills=budget_bills,
-        tax_profile=tax_profile,
-        personal_expenses=personal_expenses,
+    with tab_p_budget:
+        render_budget_tab(
+            entries=entries,
+            writeoffs=writeoffs,
+            budget_bills=budget_bills,
+            tax_profile=tax_profile,
+            personal_expenses=personal_expenses,
+            account_inflows=account_inflows,
+        )
+
+    with tab_p_settings:
+        render_personal_settings_tab(
+            budget_bills=budget_bills,
+            categories_df=categories_df,
+            sb=sb,
+        )
+
+else:
+    tab_b_breakdown, tab_b_settings = st.tabs(
+        [
+            "📊 Schedule C & Tax Breakdown",
+            "💼 Business Write-Offs & Tax Profile",
+        ]
     )
 
-with tab_settings:
-    render_settings_tab(
-        writeoffs=writeoffs,
-        budget_bills=budget_bills,
-        tax_profile=tax_profile,
-        categories_df=categories_df,
-        sb=sb,
-    )
+    with tab_b_breakdown:
+        render_breakdown_tab(
+            entries=entries,
+            writeoffs=writeoffs,
+            tax_profile=tax_profile,
+            sb=sb,
+        )
+
+    with tab_b_settings:
+        render_business_settings_tab(
+            writeoffs=writeoffs,
+            tax_profile=tax_profile,
+            sb=sb,
+        )
