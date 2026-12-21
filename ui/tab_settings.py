@@ -428,7 +428,6 @@ def render_personal_settings_tab(
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Could not delete item: {exc}")
-            
     else:
         st.info("No budgeted items saved yet. Add one below.")
 
@@ -489,5 +488,4 @@ def render_personal_settings_tab(
                     st.success(f"✅ Added {cat_clean} → {sub_clean} (${float(new_bamt):,.2f})")
                     st.rerun()
                 except Exception as exc:
-                    st.error(f"Could not save budgeted
-                        
+                    st.error(f"Could not save budgeted item: {exc}")
