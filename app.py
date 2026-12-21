@@ -61,10 +61,9 @@ if "local_tax_profile_override" in st.session_state:
 last_odo = float(entries.sort_values("entry_date").iloc[-1]["odo_end"]) if not entries.empty else 0.0
 
 if st.session_state["workspace"] == "Personal":
-    tab_p_entry, tab_p_mileage, tab_p_budget, tab_p_settings = st.tabs(
+    tab_p_entry, tab_p_budget, tab_p_settings = st.tabs(
         [
             "➕ Deposits, Reserves & Expenses",
-            "🚗 Mileage & Time",
             "🏦 Checking Ledger & Budget",
             "🏷️ Categories & Budget Setup",
         ]
@@ -75,13 +74,6 @@ if st.session_state["workspace"] == "Personal":
             entries=entries,
             last_odo=last_odo,
             categories_df=categories_df,
-            sb=sb,
-        )
-
-    with tab_p_mileage:
-        render_mileage_tab(
-            entries=entries,
-            last_odo=last_odo,
             sb=sb,
         )
 
@@ -104,12 +96,20 @@ if st.session_state["workspace"] == "Personal":
         )
 
 else:
-    tab_b_breakdown, tab_b_settings = st.tabs(
+    tab_b_mileage, tab_b_breakdown, tab_b_settings = st.tabs(
         [
+            "🚗 Mileage & Time",
             "📊 Schedule C & Tax Breakdown",
             "💼 Business Write-Offs & Tax Profile",
         ]
     )
+
+    with tab_b_mileage:
+        render_mileage_tab(
+            entries=entries,
+            last_odo=last_odo,
+            sb=sb,
+        )
 
     with tab_b_breakdown:
         render_breakdown_tab(
