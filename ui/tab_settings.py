@@ -428,3 +428,66 @@ def render_personal_settings_tab(
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Could not delete item: {exc}")
+            
+    else:
+        st.info("No budgeted items saved yet. Add one below.")
+
+    st.markdown("#### Add Budgeted Item")
+    active_cats = cat_df[cat_df["active"] == True] if (not cat_df.empty and "active" in cat_df.columns) else cat_df
+    main_cats = sorted(active_cats["category_name"].dropna().unique().tolist()) if not active_cats.empty else []
+    main_opts = main_cats + ["➕ New Category"] if main_cats else ["➕ New Category"]
+    pick_main = st.selectbox("Main Category", options=main_opts, key="bill_main_cat_pick")
+
+    if pick_main == "➕ New Category":
+        n1, n2 = st.columns(2)
+        bill_cat_val = n1.text_input("New Main Category", key="bill_new_main_txt")
+        bill_sub_val = n2.text_input("Subcategory", key="bill_new_sub_for_cat_txt")
+    else:
+        bill_cat_val = pick_main
+        sub_list = sorted(
+            active_cats[active_cats["category_name"] == pick_main]["subcategory_name"].dropna().unique().tolist()
+        )
+        sub_opts = sub_list + ["➕ New Subcategory"] if sub_list else ["➕ New Subcategory"]
+        pick_sub = st.selectbox("Subcategory", options=sub_opts, key="bill_sub_cat_pick")
+        if pick_sub == "➕ New Subcategory":
+            bill_sub_val = st.text_input(f"New Subcategory under '{pick_main}'", key="bill_new_sub_txt")
+        else:
+            bill_sub_val = pick_sub
+
+    with st.form("add_budget_bill_form", clear_on_submit=True):
+        a1, a2, a3, a4 = st.columns(4)
+        new_bamt = a1.number_input("Amount ($)", min_value=0.0, step=0.01)
+        new_bsched = a2.selectbox("Schedule Type", SCHEDULE_TYPES)
+        new_bdue = a3.number_input("Calendar Day (1–31)", min_value=1, max_value=31, value=1, step=1)
+        new_bstart = a4.date_input("Effective Start", key="new_bill_eff_start")
+
+        if st.form_submit_button("💾 Add budgeted item"):
+            if not (bill_cat_val or "").strip() or not (bill_sub_val or "").strip():
+                st.error("❌ Please select or enter both Main Category and Subcategory.")
+            elif float(new_bamt) <= 0:
+                st.error("❌ Please enter an amount greater than $0.00.")
+            else:
+                try:
+                    cat_clean = bill_cat_val.strip()
+                    sub_clean = bill_sub_val.strip()
+                    get_or_create_category(cat_clean, sub_clean, sb=sb)
+                    insert_budget_bill(
+                        {
+                            "name": sub_clean,
+                            "category": cat_clean,
+                            "subcategory_name": sub_clean,
+                            "amount": float(new_bamt),
+                            "schedule_type": new_bsched,
+                            "due_day": int(new_bdue),
+                            "week_of_period": 1,
+                            "effective_start": new_bstart.isoformat(),
+                            "effective_end": None,
+                            "active": True,
+                        },
+                        sb=sb,
+                    )
+                    st.success(f"✅ Added {cat_clean} → {sub_clean} (${float(new_bamt):,.2f})")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not save budgeted
+                        
