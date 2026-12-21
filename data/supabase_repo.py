@@ -226,6 +226,35 @@ def delete_account_inflow(inflow_id: int, sb: Client | None = None) -> None:
     client.table("account_inflows").delete().eq("id", inflow_id).execute()
 
 
+def load_reserve_ledger(sb: Client | None = None) -> pd.DataFrame:
+    client = sb or get_supabase_client()
+    try:
+        res = (
+            client.table("reserve_ledger")
+            .select("*")
+            .order("entry_date", desc=True)
+            .order("id", desc=True)
+            .execute()
+        )
+        df = pd.DataFrame(res.data)
+        if not df.empty:
+            df["entry_date"] = pd.to_datetime(df["entry_date"]).dt.date
+            df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def insert_reserve_entry(payload: dict, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    client.table("reserve_ledger").insert(payload).execute()
+
+
+def delete_reserve_entry(entry_id: int, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    client.table("reserve_ledger").delete().eq("id", entry_id).execute()
+
+
 def load_budget_bills(sb: Client | None = None) -> pd.DataFrame:
     client = sb or get_supabase_client()
     try:
@@ -235,6 +264,18 @@ def load_budget_bills(sb: Client | None = None) -> pd.DataFrame:
             df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
             if "subcategory_name" not in df.columns:
                 df["subcategory_name"] = ""
+            if "due_day" not in df.columns:
+                df["due_day"] = 1
+            else:
+                df["due_day"] = pd.to_numeric(df["due_day"], errors="coerce").fillna(1).astype(int)
+            if "effective_start" in df.columns:
+                df["effective_start"] = pd.to_datetime(df["effective_start"], errors="coerce").dt.date
+            else:
+                df["effective_start"] = date(2026, 1, 1)
+            if "effective_end" in df.columns:
+                df["effective_end"] = pd.to_datetime(df["effective_end"], errors="coerce").dt.date
+            else:
+                df["effective_end"] = None
         return df
     except Exception:
         return pd.DataFrame()
