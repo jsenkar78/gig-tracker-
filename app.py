@@ -7,12 +7,14 @@ from data.supabase_repo import (
     load_entries,
     load_expense_categories,
     load_personal_expenses,
+    load_reserve_ledger,
     load_tax_profile,
     load_writeoffs,
 )
 from ui.tab_breakdown import render_breakdown_tab
 from ui.tab_budget import render_budget_tab
 from ui.tab_entry import render_entry_tab
+from ui.tab_mileage import render_mileage_tab
 from ui.tab_settings import (
     render_business_settings_tab,
     render_personal_settings_tab,
@@ -50,6 +52,7 @@ budget_bills = load_budget_bills(sb=sb)
 categories_df = load_expense_categories(sb=sb)
 personal_expenses = load_personal_expenses(sb=sb)
 account_inflows = load_account_inflows(sb=sb)
+reserve_ledger = load_reserve_ledger(sb=sb)
 
 tax_profile = load_tax_profile(sb=sb)
 if "local_tax_profile_override" in st.session_state:
@@ -58,9 +61,10 @@ if "local_tax_profile_override" in st.session_state:
 last_odo = float(entries.sort_values("entry_date").iloc[-1]["odo_end"]) if not entries.empty else 0.0
 
 if st.session_state["workspace"] == "Personal":
-    tab_p_entry, tab_p_budget, tab_p_settings = st.tabs(
+    tab_p_entry, tab_p_mileage, tab_p_budget, tab_p_settings = st.tabs(
         [
-            "➕ Log Drives, Deposits & Expenses",
+            "➕ Deposits, Reserves & Expenses",
+            "🚗 Mileage & Time",
             "🏦 Checking Ledger & Budget",
             "🏷️ Categories & Budget Setup",
         ]
@@ -74,6 +78,13 @@ if st.session_state["workspace"] == "Personal":
             sb=sb,
         )
 
+    with tab_p_mileage:
+        render_mileage_tab(
+            entries=entries,
+            last_odo=last_odo,
+            sb=sb,
+        )
+
     with tab_p_budget:
         render_budget_tab(
             entries=entries,
@@ -82,6 +93,7 @@ if st.session_state["workspace"] == "Personal":
             tax_profile=tax_profile,
             personal_expenses=personal_expenses,
             account_inflows=account_inflows,
+            reserve_ledger=reserve_ledger,
         )
 
     with tab_p_settings:
