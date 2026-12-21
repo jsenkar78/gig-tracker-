@@ -4,8 +4,10 @@ import pandas as pd
 import streamlit as st
 
 from core.budget_engine import (
+    _parse_date,
     evaluate_weekly_necessities,
     monday_of_week,
+    resolved_due_date_in_month,
     summarize_period_budget,
 )
 from core.tax_engine import calculate_tax_waterfall
@@ -22,6 +24,94 @@ def _bucket_balance(res_df: pd.DataFrame, bucket_name: str) -> float:
     return round(ins - outs, 2)
 
 
+def _category_budget_map_for_week(
+    budget_bills: pd.DataFrame,
+    wk_start: date,
+    wk_idx: int,
+    weeks_in_period: int,
+    year: int,
+    month: int,
+) -> dict[tuple[str, str], float]:
+    """Return {(category, subcategory): budgeted_amount} for one Monday-Sunday week."""
+    out: dict[tuple[str, str], float] = {}
+    if budget_bills is None or budget_bills.empty:
+        return out
+
+    active = budget_bills[budget_bills["active"] == True].copy()
+    if active.empty:
+        return out
+
+    wk_end = wk_start + timedelta(days=6)
+    for _, row in active.iterrows():
+        cat = str(row.get("category", "Uncategorized") or "Uncategorized").strip()
+        sub = str(row.get("subcategory_name", row.get("name", "General")) or "General").strip()
+        amt = float(row["amount"])
+        sched = str(row.get("schedule_type", "weekly")).strip().lower()
+        eff_start = _parse_date(row.get("effective_start"))
+        eff_end = _parse_date(row.get("effective_end"))
+
+        applies = 0.0
+        if sched == "monthly_due_day":
+            due_day = int(row.get("due_day", 1) or 1)
+            actual_due = resolved_due_date_in_month(year, month, due_day)
+            if (eff_start is None or actual_due >= eff_start) and (eff_end is None or actual_due <= eff_end):
+                if monday_of_week(actual_due) == wk_start:
+                    applies = amt
+        else:
+            if (eff_start is None or wk_end >= eff_start) and (eff_end is None or wk_start <= eff_end):
+                if sched == "weekly":
+                    applies = amt
+                elif sched == "specific_week":
+                    if int(row.get("week_of_period", 1)) == wk_idx:
+                        applies = amt
+                elif sched == "per_period":
+                    applies = amt / max(int(weeks_in_period), 1)
+                else:
+                    applies = amt
+
+        if applies > 0:
+            key = (cat, sub)
+            out[key] = round(out.get(key, 0.0) + applies, 2)
+    return out
+
+
+def _build_comparison_df(
+    budget_map: dict[tuple[str, str], float],
+    actual_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Merge budgeted {(cat, sub): amt} with actual expenses DataFrame."""
+    actual_map: dict[tuple[str, str], float] = {}
+    if actual_df is not None and not actual_df.empty:
+        grp = actual_df.groupby(["category_name", "subcategory_name"], as_index=False)["amount"].sum()
+        for _, r in grp.iterrows():
+            key = (str(r["category_name"]).strip(), str(r["subcategory_name"]).strip())
+            actual_map[key] = round(float(r["amount"]), 2)
+
+    all_keys = sorted(set(budget_map.keys()) | set(actual_map.keys()))
+    rows = []
+    for cat, sub in all_keys:
+        b_amt = float(budget_map.get((cat, sub), 0.0))
+        a_amt = float(actual_map.get((cat, sub), 0.0))
+        var = round(b_amt - a_amt, 2)
+        if b_amt == 0 and a_amt > 0:
+            status = "⚪ Unbudgeted"
+        elif var >= 0:
+            status = "✅ Under / On"
+        else:
+            status = "⚠️ Over Budget"
+        rows.append(
+            {
+                "Main Category": cat,
+                "Subcategory": sub,
+                "Budgeted": b_amt,
+                "Actual Spent": a_amt,
+                "Variance": var,
+                "Status": status,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def render_budget_tab(
     entries: pd.DataFrame,
     writeoffs: pd.DataFrame,
@@ -31,11 +121,12 @@ def render_budget_tab(
     account_inflows: pd.DataFrame | None = None,
     reserve_ledger: pd.DataFrame | None = None,
 ) -> None:
-    """Render Budget vs. Actual, Expandable Weekly Spend, Monthly Register & Bank/Reserve Ledger."""
+    """Render Budget vs. Actual (Overall + Category-Level Weekly & Monthly), Register & Balances."""
     st.subheader("💰 Budget vs. Actual Spending & Variance Report")
     st.caption(
         "Anchored to Monday–Sunday weeks. Positive variance = Under Budget (surplus); "
-        "Negative variance = Over Budget (shortfall)."
+        "Negative variance = Over Budget (shortfall). Tax & Car Repair Reserve transfers "
+        "reduce Main Checking but are not counted as spending in the comparison below."
     )
 
     exp_df = personal_expenses if personal_expenses is not None else pd.DataFrame()
@@ -96,6 +187,8 @@ def render_budget_tab(
 
     total_weeks_count = max(len(weeks_in_month), 1)
     weekly_reports: list[dict] = []
+    weekly_budget_maps: dict[date, dict[tuple[str, str], float]] = {}
+    monthly_budget_map: dict[tuple[str, str], float] = {}
 
     for wk_idx, wk_start in enumerate(weeks_in_month, start=1):
         wk_end = wk_start + timedelta(days=6)
@@ -103,6 +196,18 @@ def render_budget_tab(
         in_month_end = min(wk_end, month_end_date)
         days_in_bucket = (in_month_end - in_month_start).days + 1
         wk_fraction = days_in_bucket / 7.0
+
+        wk_bmap = _category_budget_map_for_week(
+            budget_bills=budget_bills,
+            wk_start=wk_start,
+            wk_idx=wk_idx,
+            weeks_in_period=total_weeks_count,
+            year=picked_year,
+            month=picked_month,
+        )
+        weekly_budget_maps[wk_start] = wk_bmap
+        for k, v in wk_bmap.items():
+            monthly_budget_map[k] = round(monthly_budget_map.get(k, 0.0) + v, 2)
 
         wk_gross = 0.0
         wk_net_profit = 0.0
@@ -196,67 +301,70 @@ def render_budget_tab(
 
     st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
 
-    with st.expander("🔽 Expand Weekly Spend Details (What & How You Spent Each Week)", expanded=False):
+    with st.expander("🔽 Weekly Category-by-Category Comparison (See Where Each Week Was Over/Under)", expanded=False):
         for r in weekly_reports:
             wk_s = r["week_start"]
             st.markdown(
-                f"**{r['week_label']}** — Budgeted: `${r['necessities_target']:,.2f}` | Spent: `${r['actual_spent']:,.2f}`"
+                f"**{r['week_label']}** — Budgeted: `${r['necessities_target']:,.2f}` | "
+                f"Spent: `${r['actual_spent']:,.2f}` | Variance: `${r['budget_variance']:+,.2f}`"
             )
-            if month_exp.empty:
-                st.caption("No expenses logged for this week.")
+            wk_items = month_exp[month_exp["week_start"] == wk_s] if not month_exp.empty else pd.DataFrame()
+            wk_comp_df = _build_comparison_df(weekly_budget_maps.get(wk_s, {}), wk_items)
+            if wk_comp_df.empty:
+                st.caption("No budgeted items or expenses for this week.")
             else:
-                wk_items = month_exp[month_exp["week_start"] == wk_s]
-                if wk_items.empty:
-                    st.caption("No expenses logged for this week.")
-                else:
-                    show_wk = wk_items[
-                        ["expense_date", "category_name", "subcategory_name", "merchant", "amount", "notes"]
-                    ].rename(
-                        columns={
-                            "expense_date": "Date",
-                            "category_name": "Category",
-                            "subcategory_name": "Subcategory",
-                            "merchant": "Merchant",
-                            "amount": "Spent",
-                            "notes": "Notes",
+                st.dataframe(
+                    wk_comp_df.style.format(
+                        {
+                            "Budgeted": "${:,.2f}",
+                            "Actual Spent": "${:,.2f}",
+                            "Variance": "${:+,.2f}",
                         }
-                    )
-                    st.dataframe(show_wk.style.format({"Spent": "${:,.2f}"}), use_container_width=True, hide_index=True)
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
     st.divider()
-    st.subheader(f"🗂️ {picked_label} — Spending by Category & Subcategory")
-    if month_exp.empty:
-        st.info("No expenses logged for this month yet.")
+    st.subheader(f"🗂️ {picked_label} — Monthly Budget vs. Actual by Category & Subcategory")
+    month_comp_df = _build_comparison_df(monthly_budget_map, month_exp)
+    if month_comp_df.empty:
+        st.info("No budgeted items or expenses logged for this month yet.")
     else:
-        cat_summary = (
-            month_exp.groupby(["category_name", "subcategory_name"], as_index=False)["amount"]
+        cat_rollup = (
+            month_comp_df.groupby("Main Category", as_index=False)[["Budgeted", "Actual Spent", "Variance"]]
             .sum()
-            .sort_values(["category_name", "amount"], ascending=[True, False])
+            .sort_values("Actual Spent", ascending=False)
         )
-        cat_totals = (
-            cat_summary.groupby("category_name", as_index=False)["amount"]
-            .sum()
-            .sort_values("amount", ascending=False)
+        cat_rollup["Status"] = cat_rollup.apply(
+            lambda x: "⚪ Unbudgeted"
+            if (x["Budgeted"] == 0 and x["Actual Spent"] > 0)
+            else ("✅ Under / On" if x["Variance"] >= 0 else "⚠️ Over Budget"),
+            axis=1,
         )
 
-        st.markdown("#### Main Category Totals")
+        st.markdown("#### Main Category Comparison")
         st.dataframe(
-            cat_totals.rename(columns={"category_name": "Main Category", "amount": "Total Spent"}).style.format(
-                {"Total Spent": "${:,.2f}"}
+            cat_rollup.style.format(
+                {
+                    "Budgeted": "${:,.2f}",
+                    "Actual Spent": "${:,.2f}",
+                    "Variance": "${:+,.2f}",
+                }
             ),
             use_container_width=True,
             hide_index=True,
         )
 
-        st.markdown("#### Subcategory Breakdown")
+        st.markdown("#### Subcategory Comparison")
         st.dataframe(
-            cat_summary.rename(
-                columns={
-                    "category_name": "Main Category",
-                    "subcategory_name": "Subcategory",
-                    "amount": "Spent",
+            month_comp_df.style.format(
+                {
+                    "Budgeted": "${:,.2f}",
+                    "Actual Spent": "${:,.2f}",
+                    "Variance": "${:+,.2f}",
                 }
-            ).style.format({"Spent": "${:,.2f}"}),
+            ),
             use_container_width=True,
             hide_index=True,
         )
