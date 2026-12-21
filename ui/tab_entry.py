@@ -2,12 +2,11 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
-from config.irs_rules import PLATFORMS, get_mileage_rate
 from data.supabase_repo import (
     get_or_create_category,
     insert_account_inflow,
-    insert_entry,
     insert_personal_expense,
+    insert_reserve_entry,
 )
 
 
@@ -17,101 +16,7 @@ def render_entry_tab(
     categories_df: pd.DataFrame | None = None,
     sb=None,
 ) -> None:
-    """Render Personal & Bank Ledger Entry: Unified Driving Log, Deposits & Expenses."""
-    st.subheader("🚗 Log Daily Driving (Business & Personal Odometer)")
-
-    pending_warning = st.session_state.pop("pending_odo_warning", None)
-    if pending_warning:
-        st.warning(pending_warning)
-
-    with st.form("add_entry", clear_on_submit=True):
-        col1, col2 = st.columns(2)
-        with col1:
-            entry_type = st.selectbox("Entry Type", ["Business", "Personal"])
-
-            if entry_type == "Business":
-                entry_date = st.date_input("Date", value=date.today(), max_value=date.today())
-                platform = st.selectbox("Platform", PLATFORMS)
-                income = st.number_input("Gig Income ($)", min_value=0.0, step=0.01)
-                hours_worked = st.number_input("Hours Worked (Active)", min_value=0.0, step=0.1)
-                start_date = end_date = entry_date
-            else:
-                date_range = st.date_input(
-                    "Date Range",
-                    value=(date.today(), date.today()),
-                    max_value=date.today(),
-                )
-                if isinstance(date_range, tuple) and len(date_range) == 2:
-                    start_date, end_date = date_range
-                elif isinstance(date_range, (list, tuple)) and len(date_range) == 1:
-                    start_date = end_date = date_range[0]
-                else:
-                    start_date = end_date = date_range
-                entry_date = start_date
-                platform = "N/A"
-                income = 0.0
-                hours_worked = 0.0
-
-        with col2:
-            odo_start = st.number_input("Odometer start", min_value=0.0, step=0.1, value=float(last_odo))
-            odo_end = st.number_input("Odometer end", min_value=0.0, step=0.1, value=float(last_odo))
-
-        notes = st.text_input("Notes (optional)")
-        submitted = st.form_submit_button("💾 Save Driving Entry")
-
-        if submitted:
-            if odo_end <= odo_start:
-                st.error("❌ End odometer must be greater than start.")
-            elif entry_type == "Business" and hours_worked <= 0:
-                st.error("❌ Error: You must enter Hours Worked for Business entries to keep your hourly wage accurate.")
-            else:
-                try:
-                    final_income = float(income) if entry_type == "Business" else 0.0
-                    final_platform = platform if entry_type == "Business" else "N/A"
-                    final_hours = float(hours_worked) if entry_type == "Business" else 0.0
-                    final_notes = (notes or "").strip()
-
-                    if entry_type == "Business" and not entries.empty:
-                        past_entries = entries[entries["entry_date"] < entry_date].sort_values("entry_date")
-                        if not past_entries.empty:
-                            prev_odo = float(past_entries.iloc[-1]["odo_end"])
-                            if float(odo_start) != prev_odo and float(odo_start) != 0.0:
-                                st.session_state["pending_odo_warning"] = (
-                                    f"⚠️ Odometer mismatch: Last logged entry ended at {prev_odo:,.1f}, "
-                                    f"but you started at {float(odo_start):,.1f}. Did you forget to log a personal trip?"
-                                )
-
-                    if entry_type == "Personal" and start_date != end_date:
-                        prefix = f"Personal Trip: {start_date} to {end_date}."
-                        final_notes = f"{prefix} {final_notes}".strip()
-
-                    insert_entry(
-                        {
-                            "entry_date": entry_date.isoformat(),
-                            "entry_type": entry_type,
-                            "platform": final_platform,
-                            "income": final_income,
-                            "odo_start": float(odo_start),
-                            "odo_end": float(odo_end),
-                            "hours_worked": final_hours,
-                            "notes": final_notes,
-                        },
-                        sb=sb,
-                    )
-
-                    miles = float(odo_end) - float(odo_start)
-                    _ = get_mileage_rate(entry_date)
-                    msg = f"✅ Saved {entry_type} on {entry_date} | {miles:.1f} miles."
-                    if entry_type == "Business":
-                        hourly = final_income / final_hours if final_hours > 0 else 0.0
-                        msg += f" | Income: ${final_income:.2f} | Hours: {final_hours:.1f} | Hourly: ${hourly:.2f}/hr"
-
-                    st.success(msg)
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Save failed: {exc}")
-
-    st.divider()
+    """Render Personal & Bank Ledger Entry: Deposits, Reserve Transfers & Expenses."""
     st.subheader("🏦 Checking Account Deposit / Opening Balance (Non-Taxable)")
     st.caption(
         "Log your starting bank balance or non-taxable deposits (gifts, support, refunds, transfers) "
@@ -120,12 +25,12 @@ def render_entry_tab(
 
     with st.form("add_inflow_form", clear_on_submit=True):
         i1, i2, i3 = st.columns(3)
-        inf_date = i1.date_input("Date", value=date.today(), max_value=date.today(), key="inf_date_input")
+        inf_date = i1.date_input("Date", value=date.today(), key="inf_date_input")
         inf_type = i2.selectbox("Deposit Type", ["Non-Taxable Deposit", "Opening Balance"], key="inf_type_select")
         inf_amt = i3.number_input("Amount ($)", min_value=0.0, step=0.01, key="inf_amt_input")
 
         i4, i5 = st.columns(2)
-        inf_source = i4.text_input("Source (optional)", placeholder="e.g. Jan 1 Starting Balance, Gift / Support")
+        inf_source = i4.text_input("Source (optional)", placeholder="e.g. Nov 1 Checking Balance, Gift / Support")
         inf_notes = i5.text_input("Notes (optional)", key="inf_notes_input")
 
         if st.form_submit_button("💾 Save Bank Inflow"):
@@ -149,6 +54,47 @@ def render_entry_tab(
                     st.error(f"Could not save bank inflow: {exc}")
 
     st.divider()
+    st.subheader("🛡️ Tax & Car Repair Reserve Ledger")
+    st.caption(
+        "Transfer In moves money from your main checking into Tax Reserve or Car Repair Reserve "
+        "(reducing main checking spendable cash). Withdrawal lowers that reserve bucket when you pay taxes or car repairs."
+    )
+
+    with st.form("add_reserve_form", clear_on_submit=True):
+        r1, r2, r3 = st.columns(3)
+        res_date = r1.date_input("Date", value=date.today(), key="res_date_input")
+        res_bucket = r2.selectbox("Reserve Bucket", ["Tax Reserve", "Car Repair Reserve"], key="res_bucket_select")
+        res_dir = r3.selectbox("Action", ["Transfer In", "Withdrawal"], key="res_dir_select")
+
+        r4, r5 = st.columns(2)
+        res_amt = r4.number_input("Amount ($)", min_value=0.0, step=0.01, key="res_amt_input")
+        res_notes = r5.text_input(
+            "Notes (optional)",
+            placeholder="e.g. Weekly set-aside, Brake pads, Quarterly tax",
+            key="res_notes_input",
+        )
+
+        if st.form_submit_button("💾 Save Reserve Entry"):
+            if float(res_amt) <= 0:
+                st.error("❌ Please enter an amount greater than $0.00.")
+            else:
+                try:
+                    insert_reserve_entry(
+                        {
+                            "entry_date": res_date.isoformat(),
+                            "bucket": res_bucket,
+                            "direction": res_dir,
+                            "amount": float(res_amt),
+                            "notes": (res_notes or "").strip(),
+                        },
+                        sb=sb,
+                    )
+                    st.success(f"✅ Saved {res_dir} of ${float(res_amt):,.2f} for {res_bucket}")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not save reserve entry: {exc}")
+
+    st.divider()
     st.subheader("💳 Log Outgoing Expense (Category → Subcategory)")
     st.caption(
         "Dropdowns only show categories and subcategories you have created. "
@@ -168,12 +114,12 @@ def render_entry_tab(
         c_new1, c_new2 = st.columns(2)
         chosen_main = c_new1.text_input(
             "New Main Category Name",
-            placeholder="e.g. Groceries, Entertainment, Bills",
+            placeholder="e.g. Groceries, Utilities, Entertainment",
             key="exp_new_main_txt",
         )
         chosen_sub = c_new2.text_input(
             "First Subcategory Name",
-            placeholder="e.g. Meat & Proteins, Fast Food",
+            placeholder="e.g. Meat & Protein, Electric, Bar & Restaurant",
             key="exp_new_sub_for_cat_txt",
         )
     else:
@@ -187,7 +133,7 @@ def render_entry_tab(
         if selected_sub == "➕ New Subcategory":
             chosen_sub = st.text_input(
                 f"New Subcategory under '{selected_main}'",
-                placeholder="e.g. Paper Products, Sit-Down Dinner",
+                placeholder="e.g. Pantry & Dry Goods, Gas, Visa",
                 key="exp_new_sub_txt",
             )
         else:
@@ -195,9 +141,9 @@ def render_entry_tab(
 
     with st.form("add_expense_form", clear_on_submit=True):
         e1, e2, e3 = st.columns(3)
-        exp_date = e1.date_input("Expense Date", value=date.today(), max_value=date.today())
+        exp_date = e1.date_input("Expense Date", value=date.today())
         exp_amt = e2.number_input("Amount ($)", min_value=0.0, step=0.01)
-        exp_merchant = e3.text_input("Merchant / Store (optional)", placeholder="e.g. Giant Eagle, Ale Mary's")
+        exp_merchant = e3.text_input("Merchant / Store (optional)", placeholder="e.g. Giant Eagle, Verizon")
         exp_notes = st.text_input("Notes (optional)")
 
         if st.form_submit_button("💾 Save Expense"):
