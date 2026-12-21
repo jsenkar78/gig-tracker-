@@ -427,4 +427,4 @@ def render_personal_settings_tab(
                         st.success(f"🗑️ Deleted item #{sel_bill_id}")
                         st.rerun()
                     except Exception as exc:
-                        st.error(f"Could not delete item: {exc}
+                        st.error(f"Could not delete item: {exc})
