@@ -1,5 +1,5 @@
 from calendar import monthrange
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import pandas as pd
 
 
@@ -15,12 +15,23 @@ def monday_of_week(d: date) -> date:
 
 
 def _parse_date(val) -> date | None:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
+    """Convert pandas Timestamps/NaT, strings, or dates into a plain date or None."""
+    if val is None:
         return None
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
+    if isinstance(val, datetime):
+        return val.date()
     if isinstance(val, date):
         return val
     if isinstance(val, str) and val.strip():
-        return date.fromisoformat(val.strip()[:10])
+        try:
+            return date.fromisoformat(val.strip()[:10])
+        except ValueError:
+            pass
     try:
         ts = pd.to_datetime(val, errors="coerce")
         if pd.notna(ts):
@@ -46,7 +57,7 @@ def compute_weekly_necessities_target(
     if active.empty:
         return 0.0
 
-    wk_start = week_start
+    wk_start = _parse_date(week_start)
     if wk_start is None and year is not None and month is not None:
         first_day = date(year, month, 1)
         while first_day.weekday() != 0:
