@@ -1,119 +1,142 @@
+from calendar import monthrange
+from datetime import date, timedelta
 import pandas as pd
 
 
-def compute_weekly_necessities(
-    budget_bills: pd.DataFrame | None,
+def resolved_due_date_in_month(year: int, month: int, due_day: int) -> date:
+    """Resolve due_day (1-31) to a valid date in (year, month), clamping e.g. 30 -> Feb 28."""
+    last_day = monthrange(year, month)[1]
+    safe_day = max(1, min(int(due_day), last_day))
+    return date(year, month, safe_day)
+
+
+def monday_of_week(d: date) -> date:
+    return d - timedelta(days=d.weekday())
+
+
+def _parse_date(val) -> date | None:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    if isinstance(val, date):
+        return val
+    if isinstance(val, str) and val.strip():
+        return date.fromisoformat(val.strip()[:10])
+    try:
+        ts = pd.to_datetime(val, errors="coerce")
+        if pd.notna(ts):
+            return ts.date()
+    except Exception:
+        pass
+    return None
+
+
+def compute_weekly_necessities_target(
+    budget_bills: pd.DataFrame,
     week_index_in_period: int = 1,
     weeks_in_period: int = 4,
+    week_start: date | None = None,
+    year: int | None = None,
+    month: int | None = None,
 ) -> float:
-    """
-    Calculate budgeted amount due for a specific Monday-Sunday week within a period:
-      - 'weekly': full amount every week
-      - 'specific_week': full amount when week_of_period == week_index_in_period
-      - 'per_period': amount split evenly across weeks_in_period
-    """
+    """Calculate total budgeted target for a specific Monday-Sunday week."""
     if budget_bills is None or budget_bills.empty:
         return 0.0
 
-    df = budget_bills.copy()
-    if "active" in df.columns:
-        df = df[df["active"] == True]
-    if df.empty:
+    active = budget_bills[budget_bills["active"] == True].copy()
+    if active.empty:
         return 0.0
 
-    safe_weeks = max(int(weeks_in_period), 1)
+    wk_start = week_start
+    if wk_start is None and year is not None and month is not None:
+        first_day = date(year, month, 1)
+        while first_day.weekday() != 0:
+            first_day += timedelta(days=1)
+        wk_start = first_day + timedelta(days=7 * (week_index_in_period - 1))
+
+    wk_end = (wk_start + timedelta(days=6)) if wk_start is not None else None
+
     total = 0.0
-
-    for _, row in df.iterrows():
-        amt = float(row.get("amount", 0.0) or 0.0)
+    for _, row in active.iterrows():
+        amt = float(row["amount"])
         sched = str(row.get("schedule_type", "weekly")).strip().lower()
-        wk_num = int(row.get("week_of_period", 1) or 1)
+        eff_start = _parse_date(row.get("effective_start"))
+        eff_end = _parse_date(row.get("effective_end"))
 
-        if sched == "weekly":
-            total += amt
-        elif sched == "specific_week":
-            if wk_num == int(week_index_in_period):
+        if sched == "monthly_due_day" and year is not None and month is not None and wk_start is not None:
+            due_day = int(row.get("due_day", 1) or 1)
+            actual_due = resolved_due_date_in_month(year, month, due_day)
+            if eff_start is not None and actual_due < eff_start:
+                continue
+            if eff_end is not None and actual_due > eff_end:
+                continue
+            if monday_of_week(actual_due) == wk_start:
                 total += amt
-        elif sched == "per_period":
-            total += amt / float(safe_weeks)
         else:
-            total += amt
+            if wk_start is not None and wk_end is not None:
+                if eff_start is not None and wk_end < eff_start:
+                    continue
+                if eff_end is not None and wk_start > eff_end:
+                    continue
+
+            if sched == "weekly":
+                total += amt
+            elif sched == "specific_week":
+                if int(row.get("week_of_period", 1)) == week_index_in_period:
+                    total += amt
+            elif sched == "per_period":
+                total += amt / max(int(weeks_in_period), 1)
+            else:
+                total += amt
 
     return round(total, 2)
 
 
 def evaluate_weekly_necessities(
-    budget_bills: pd.DataFrame | None,
+    budget_bills: pd.DataFrame,
     week_index_in_period: int,
     weeks_in_period: int,
     actual_gross_income: float,
     actual_tax_set_aside: float,
     actual_personal_expenses: float = 0.0,
+    week_start: date | None = None,
+    year: int | None = None,
+    month: int | None = None,
 ) -> dict:
-    """
-    Compare weekly take-home cash (after tax set-aside) against budgeted target
-    and actual logged expenses.
-    Positive budget_variance = Under Budget (surplus).
-    Negative budget_variance = Over Budget (shortfall).
-    """
-    budget_target = compute_weekly_necessities(
+    """Evaluate weekly budget target vs. actual logged expenses."""
+    target = compute_weekly_necessities_target(
         budget_bills=budget_bills,
         week_index_in_period=week_index_in_period,
         weeks_in_period=weeks_in_period,
+        week_start=week_start,
+        year=year,
+        month=month,
     )
-
-    gross = float(actual_gross_income or 0.0)
-    tax = float(actual_tax_set_aside or 0.0)
-    actual_spent = float(actual_personal_expenses or 0.0)
-
-    after_tax_cash = gross - tax
-    target_variance = budget_target - actual_spent
-    net_cash_after_outflow = after_tax_cash - actual_spent
-    remaining_needed = max(0.0, (budget_target + tax) - gross)
-
+    budget_variance = round(target - actual_personal_expenses, 2)
+    net_cash_after_outflow = round(actual_gross_income - actual_tax_set_aside - actual_personal_expenses, 2)
     return {
-        "week_index": int(week_index_in_period),
-        "necessities_target": round(budget_target, 2),
-        "actual_spent": round(actual_spent, 2),
-        "actual_gross": round(gross, 2),
-        "actual_tax": round(tax, 2),
-        "spendable_cash": round(after_tax_cash, 2),
-        "net_cash_after_outflow": round(net_cash_after_outflow, 2),
-        "budget_variance": round(target_variance, 2),
-        "remaining_gross_needed": round(remaining_needed, 2),
+        "necessities_target": target,
+        "actual_spent": round(actual_personal_expenses, 2),
+        "budget_variance": budget_variance,
+        "actual_gross": round(actual_gross_income, 2),
+        "actual_tax": round(actual_tax_set_aside, 2),
+        "net_cash_after_outflow": net_cash_after_outflow,
+        "shortfall": round(max(0.0, actual_personal_expenses - target), 2),
     }
 
 
 def summarize_period_budget(weekly_reports: list[dict]) -> dict:
-    """Aggregate weekly budget evaluations across a window."""
-    if not weekly_reports:
-        return {
-            "total_necessities": 0.0,
-            "total_actual_spent": 0.0,
-            "total_gross": 0.0,
-            "total_tax": 0.0,
-            "total_spendable": 0.0,
-            "total_net_cash": 0.0,
-            "total_variance": 0.0,
-            "total_remaining_needed": 0.0,
-        }
-
-    total_nec = sum(float(r.get("necessities_target", 0.0)) for r in weekly_reports)
-    total_spent = sum(float(r.get("actual_spent", 0.0)) for r in weekly_reports)
-    total_gross = sum(float(r.get("actual_gross", 0.0)) for r in weekly_reports)
-    total_tax = sum(float(r.get("actual_tax", 0.0)) for r in weekly_reports)
-    total_spend = sum(float(r.get("spendable_cash", 0.0)) for r in weekly_reports)
-    total_net = sum(float(r.get("net_cash_after_outflow", 0.0)) for r in weekly_reports)
-    total_var = round(total_nec - total_spent, 2)
-    total_rem = max(0.0, (total_nec + total_tax) - total_gross)
-
+    """Aggregate weekly budget vs. actual evaluations into period totals."""
+    tot_target = sum(r["necessities_target"] for r in weekly_reports)
+    tot_spent = sum(r["actual_spent"] for r in weekly_reports)
+    tot_gross = sum(r["actual_gross"] for r in weekly_reports)
+    tot_tax = sum(r["actual_tax"] for r in weekly_reports)
+    tot_var = sum(r["budget_variance"] for r in weekly_reports)
+    tot_net = sum(r["net_cash_after_outflow"] for r in weekly_reports)
     return {
-        "total_necessities": round(total_nec, 2),
-        "total_actual_spent": round(total_spent, 2),
-        "total_gross": round(total_gross, 2),
-        "total_tax": round(total_tax, 2),
-        "total_spendable": round(total_spend, 2),
-        "total_net_cash": round(total_net, 2),
-        "total_variance": total_var,
-        "total_remaining_needed": round(total_rem, 2),
+        "total_necessities": round(tot_target, 2),
+        "total_actual_spent": round(tot_spent, 2),
+        "total_variance": round(tot_var, 2),
+        "total_gross": round(tot_gross, 2),
+        "total_tax": round(tot_tax, 2),
+        "total_net_cash": round(tot_net, 2),
     }
