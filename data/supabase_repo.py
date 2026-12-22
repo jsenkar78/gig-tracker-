@@ -192,6 +192,11 @@ def insert_personal_expense(payload: dict, sb: Client | None = None) -> None:
     client.table("personal_expenses").insert(payload).execute()
 
 
+def update_personal_expense(expense_id: int, payload: dict, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    client.table("personal_expenses").update(payload).eq("id", expense_id).execute()
+
+
 def delete_personal_expense(expense_id: int, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
     client.table("personal_expenses").delete().eq("id", expense_id).execute()
@@ -221,6 +226,11 @@ def insert_account_inflow(payload: dict, sb: Client | None = None) -> None:
     client.table("account_inflows").insert(payload).execute()
 
 
+def update_account_inflow(inflow_id: int, payload: dict, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    client.table("account_inflows").update(payload).eq("id", inflow_id).execute()
+
+
 def delete_account_inflow(inflow_id: int, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
     client.table("account_inflows").delete().eq("id", inflow_id).execute()
@@ -248,6 +258,11 @@ def load_reserve_ledger(sb: Client | None = None) -> pd.DataFrame:
 def insert_reserve_entry(payload: dict, sb: Client | None = None) -> None:
     client = sb or get_supabase_client()
     client.table("reserve_ledger").insert(payload).execute()
+
+
+def update_reserve_entry(entry_id: int, payload: dict, sb: Client | None = None) -> None:
+    client = sb or get_supabase_client()
+    client.table("reserve_ledger").update(payload).eq("id", entry_id).execute()
 
 
 def delete_reserve_entry(entry_id: int, sb: Client | None = None) -> None:
