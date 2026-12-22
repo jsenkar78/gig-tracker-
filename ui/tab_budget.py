@@ -11,6 +11,15 @@ from core.budget_engine import (
     summarize_period_budget,
 )
 from core.tax_engine import calculate_tax_waterfall
+from data.supabase_repo import (
+    delete_account_inflow,
+    delete_personal_expense,
+    delete_reserve_entry,
+    get_or_create_category,
+    update_account_inflow,
+    update_personal_expense,
+    update_reserve_entry,
+)
 
 
 def _bucket_balance(res_df: pd.DataFrame, bucket_name: str) -> float:
@@ -120,8 +129,9 @@ def render_budget_tab(
     personal_expenses: pd.DataFrame | None = None,
     account_inflows: pd.DataFrame | None = None,
     reserve_ledger: pd.DataFrame | None = None,
+    sb=None,
 ) -> None:
-    """Render Budget vs. Actual (Overall + Category-Level Weekly & Monthly), Register & Balances."""
+    """Render Budget vs. Actual (Overall + Category-Level Weekly & Monthly), Register & Edit/Delete."""
     st.subheader("💰 Budget vs. Actual Spending & Variance Report")
     st.caption(
         "Anchored to Monday–Sunday weeks. Positive variance = Under Budget (surplus); "
@@ -174,6 +184,24 @@ def render_budget_tab(
             & (exp_df["expense_date"].apply(lambda d: d.month) == picked_month)
         ].copy()
         if not exp_df.empty
+        else pd.DataFrame()
+    )
+
+    month_inf = (
+        inf_df[
+            (inf_df["inflow_date"].apply(lambda d: d.year) == picked_year)
+            & (inf_df["inflow_date"].apply(lambda d: d.month) == picked_month)
+        ].copy()
+        if not inf_df.empty
+        else pd.DataFrame()
+    )
+
+    month_res = (
+        res_df[
+            (res_df["entry_date"].apply(lambda d: d.year) == picked_year)
+            & (res_df["entry_date"].apply(lambda d: d.month) == picked_month)
+        ].copy()
+        if not res_df.empty
         else pd.DataFrame()
     )
 
@@ -386,14 +414,6 @@ def render_budget_tab(
                     }
                 )
 
-    month_inf = (
-        inf_df[
-            (inf_df["inflow_date"].apply(lambda d: d.year) == picked_year)
-            & (inf_df["inflow_date"].apply(lambda d: d.month) == picked_month)
-        ].copy()
-        if not inf_df.empty
-        else pd.DataFrame()
-    )
     if not month_inf.empty:
         for _, r in month_inf.iterrows():
             ledger_rows.append(
@@ -431,6 +451,187 @@ def render_budget_tab(
             use_container_width=True,
             hide_index=True,
         )
+
+    with st.expander("✏️ Edit or Delete Expenses, Deposits & Reserve Transfers", expanded=False):
+        edit_kind = st.radio(
+            "What do you want to edit or delete?",
+            ["Personal Expense", "Bank Deposit / Opening Balance", "Reserve Transfer"],
+            horizontal=True,
+            key="ledger_edit_kind",
+        )
+
+        if edit_kind == "Personal Expense":
+            if month_exp.empty:
+                st.info(f"No personal expenses logged in {picked_label}.")
+            else:
+                exp_ids = month_exp["id"].tolist()
+                sel_eid = st.selectbox(
+                    "Select expense to edit or delete",
+                    options=exp_ids,
+                    format_func=lambda i: (
+                        f"#{i} — {month_exp.loc[month_exp['id'] == i, 'expense_date'].iloc[0]} | "
+                        f"{month_exp.loc[month_exp['id'] == i, 'category_name'].iloc[0]} → "
+                        f"{month_exp.loc[month_exp['id'] == i, 'subcategory_name'].iloc[0]} "
+                        f"(${float(month_exp.loc[month_exp['id'] == i, 'amount'].iloc[0]):,.2f})"
+                    ),
+                    key="edit_exp_select",
+                )
+                erow = month_exp.loc[month_exp["id"] == sel_eid].iloc[0]
+                with st.form("edit_personal_expense_form"):
+                    ec1, ec2, ec3 = st.columns(3)
+                    e_date = ec1.date_input("Date", value=erow["expense_date"])
+                    e_amt = ec2.number_input("Amount ($)", min_value=0.0, value=float(erow["amount"]), step=0.01)
+                    e_merch = ec3.text_input("Merchant", value=str(erow.get("merchant", "") or ""))
+                    ec4, ec5 = st.columns(2)
+                    e_cat = ec4.text_input("Main Category", value=str(erow.get("category_name", "")))
+                    e_sub = ec5.text_input("Subcategory", value=str(erow.get("subcategory_name", "")))
+                    e_notes = st.text_input("Notes", value=str(erow.get("notes", "") or ""))
+
+                    b_save, b_del = st.columns(2)
+                    if b_save.form_submit_button("💾 Save Expense Changes"):
+                        try:
+                            cat_id = get_or_create_category(e_cat, e_sub, sb=sb)
+                            update_personal_expense(
+                                int(sel_eid),
+                                {
+                                    "expense_date": e_date.isoformat(),
+                                    "category_id": int(cat_id),
+                                    "merchant": e_merch.strip(),
+                                    "amount": float(e_amt),
+                                    "notes": e_notes.strip(),
+                                },
+                                sb=sb,
+                            )
+                            st.success(f"✅ Updated expense #{sel_eid}")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not update expense: {exc}")
+                    if b_del.form_submit_button("🗑️ Delete Expense"):
+                        try:
+                            delete_personal_expense(int(sel_eid), sb=sb)
+                            st.success(f"🗑️ Deleted expense #{sel_eid}")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not delete expense: {exc}")
+
+        elif edit_kind == "Bank Deposit / Opening Balance":
+            if month_inf.empty:
+                st.info(f"No bank deposits or opening balances logged in {picked_label}.")
+            else:
+                inf_ids = month_inf["id"].tolist()
+                sel_iid = st.selectbox(
+                    "Select deposit to edit or delete",
+                    options=inf_ids,
+                    format_func=lambda i: (
+                        f"#{i} — {month_inf.loc[month_inf['id'] == i, 'inflow_date'].iloc[0]} | "
+                        f"{month_inf.loc[month_inf['id'] == i, 'inflow_type'].iloc[0]} "
+                        f"(${float(month_inf.loc[month_inf['id'] == i, 'amount'].iloc[0]):,.2f})"
+                    ),
+                    key="edit_inf_select",
+                )
+                irow = month_inf.loc[month_inf["id"] == sel_iid].iloc[0]
+                inflow_types = ["Non-Taxable Deposit", "Opening Balance"]
+                cur_it = str(irow.get("inflow_type", "Non-Taxable Deposit"))
+                with st.form("edit_inflow_form"):
+                    ic1, ic2, ic3 = st.columns(3)
+                    i_date = ic1.date_input("Date", value=irow["inflow_date"])
+                    i_type = ic2.selectbox(
+                        "Deposit Type",
+                        inflow_types,
+                        index=inflow_types.index(cur_it) if cur_it in inflow_types else 0,
+                    )
+                    i_amt = ic3.number_input("Amount ($)", min_value=0.0, value=float(irow["amount"]), step=0.01)
+                    i_src = st.text_input("Source", value=str(irow.get("source_name", "") or ""))
+                    i_notes = st.text_input("Notes", value=str(irow.get("notes", "") or ""))
+
+                    b_save, b_del = st.columns(2)
+                    if b_save.form_submit_button("💾 Save Deposit Changes"):
+                        try:
+                            update_account_inflow(
+                                int(sel_iid),
+                                {
+                                    "inflow_date": i_date.isoformat(),
+                                    "inflow_type": i_type,
+                                    "source_name": i_src.strip(),
+                                    "amount": float(i_amt),
+                                    "notes": i_notes.strip(),
+                                },
+                                sb=sb,
+                            )
+                            st.success(f"✅ Updated deposit #{sel_iid}")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not update deposit: {exc}")
+                    if b_del.form_submit_button("🗑️ Delete Deposit"):
+                        try:
+                            delete_account_inflow(int(sel_iid), sb=sb)
+                            st.success(f"🗑️ Deleted deposit #{sel_iid}")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not delete deposit: {exc}")
+
+        else:
+            if month_res.empty:
+                st.info(f"No reserve transfers logged in {picked_label}.")
+            else:
+                res_ids = month_res["id"].tolist()
+                sel_rid = st.selectbox(
+                    "Select reserve transfer to edit or delete",
+                    options=res_ids,
+                    format_func=lambda i: (
+                        f"#{i} — {month_res.loc[month_res['id'] == i, 'entry_date'].iloc[0]} | "
+                        f"{month_res.loc[month_res['id'] == i, 'bucket'].iloc[0]} "
+                        f"({month_res.loc[month_res['id'] == i, 'direction'].iloc[0]}) "
+                        f"${float(month_res.loc[month_res['id'] == i, 'amount'].iloc[0]):,.2f}"
+                    ),
+                    key="edit_res_select",
+                )
+                rrow = month_res.loc[month_res["id"] == sel_rid].iloc[0]
+                buckets = ["Tax Reserve", "Car Repair Reserve"]
+                dirs = ["Transfer In", "Withdrawal"]
+                cur_b = str(rrow.get("bucket", "Tax Reserve"))
+                cur_d = str(rrow.get("direction", "Transfer In"))
+                with st.form("edit_reserve_form"):
+                    rc1, rc2, rc3, rc4 = st.columns(4)
+                    r_date = rc1.date_input("Date", value=rrow["entry_date"])
+                    r_bucket = rc2.selectbox(
+                        "Bucket",
+                        buckets,
+                        index=buckets.index(cur_b) if cur_b in buckets else 0,
+                    )
+                    r_dir = rc3.selectbox(
+                        "Action",
+                        dirs,
+                        index=dirs.index(cur_d) if cur_d in dirs else 0,
+                    )
+                    r_amt = rc4.number_input("Amount ($)", min_value=0.0, value=float(rrow["amount"]), step=0.01)
+                    r_notes = st.text_input("Notes", value=str(rrow.get("notes", "") or ""))
+
+                    b_save, b_del = st.columns(2)
+                    if b_save.form_submit_button("💾 Save Reserve Changes"):
+                        try:
+                            update_reserve_entry(
+                                int(sel_rid),
+                                {
+                                    "entry_date": r_date.isoformat(),
+                                    "bucket": r_bucket,
+                                    "direction": r_dir,
+                                    "amount": float(r_amt),
+                                    "notes": r_notes.strip(),
+                                },
+                                sb=sb,
+                            )
+                            st.success(f"✅ Updated reserve entry #{sel_rid}")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not update reserve entry: {exc}")
+                    if b_del.form_submit_button("🗑️ Delete Reserve Entry"):
+                        try:
+                            delete_reserve_entry(int(sel_rid), sb=sb)
+                            st.success(f"🗑️ Deleted reserve entry #{sel_rid}")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not delete reserve entry: {exc}")
 
     st.divider()
     st.subheader(f"🏦 {picked_year} Checking Account Ledger & Reserve Balances")
