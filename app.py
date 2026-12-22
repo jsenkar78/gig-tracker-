@@ -86,6 +86,7 @@ if st.session_state["workspace"] == "Personal":
             personal_expenses=personal_expenses,
             account_inflows=account_inflows,
             reserve_ledger=reserve_ledger,
+            sb=sb,
         )
 
     with tab_p_settings:
