@@ -145,9 +145,10 @@ def render_assistant_tab(
                 try:
                     client = genai.Client(api_key=api_key)
                     resp = client.models.generate_content(
-                        model="gemini-2.5-flash",
+                        model="gemini-3.5-flash-lite",
                         contents=full_prompt,
                     )
+
                     answer = resp.text or "No response returned."
                 except Exception as exc:
                     answer = f"⚠️ AI request failed: {exc}"
