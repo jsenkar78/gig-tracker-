@@ -191,7 +191,7 @@ def render_budget_tab(
         f"${summary['total_variance']:+,.2f}",
         delta=f"${summary['remaining_to_earn']:,.2f} left to earn vs. budget",
     )
-        if period_weeks:
+    if period_weeks:
         pacing_week_ranges = [(ws, ws + timedelta(days=6)) for ws in period_weeks]
         pacing_weekly_earned = {
             idx: float(r.get("actual_gross", 0.0))
