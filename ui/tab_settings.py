@@ -1,10 +1,9 @@
-from datetime import date
+from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
 from data.supabase_repo import (
     delete_writeoff,
-    get_or_create_category,
     get_supabase_client,
     insert_budget_bill,
     insert_writeoff,
@@ -19,8 +18,21 @@ US_STATES = [
     "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
 ]
 
+ALLOWED_BILL_COLUMNS = {
+    "name",
+    "category",
+    "subcategory_name",
+    "amount",
+    "schedule_type",
+    "due_day",
+    "active",
+    "effective_start",
+    "effective_end",
+    "notes",
+}
 
-def _safe_date(val, fallback: date) -> date:
+
+def _safe_date(val, fallback: date | None) -> date | None:
     if val is None or (isinstance(val, float) and pd.isna(val)) or pd.isna(val):
         return fallback
     if isinstance(val, date):
@@ -31,9 +43,36 @@ def _safe_date(val, fallback: date) -> date:
         return fallback
 
 
+def _bill_status(row: pd.Series, today: date) -> str:
+    if not bool(row.get("active", True)):
+        return "Off"
+    eff_s = _safe_date(row.get("effective_start"), None)
+    eff_e = _safe_date(row.get("effective_end"), None)
+    if eff_s is not None and today < eff_s:
+        return "Scheduled"
+    if eff_e is not None and today > eff_e:
+        return "Ended"
+    return "Active"
+
+
+def _clean_bill_payload(payload: dict) -> dict:
+    return {k: v for k, v in payload.items() if k in ALLOWED_BILL_COLUMNS}
+
+
 def _save_budget_bill(bill_id: int, payload: dict, sb=None) -> None:
     client = sb or get_supabase_client()
-    client.table("budget_bills").update(payload).eq("id", int(bill_id)).execute()
+    clean = _clean_bill_payload(payload)
+    client.table("budget_bills").update(clean).eq("id", int(bill_id)).execute()
+
+
+def _insert_budget_bill_safe(payload: dict, sb=None) -> None:
+    clean = _clean_bill_payload(payload)
+    try:
+        insert_budget_bill(clean, sb=sb)
+    except Exception:
+        # Fallback if the budget_bills table does not have a `notes` column yet.
+        no_notes = {k: v for k, v in clean.items() if k != "notes"}
+        insert_budget_bill(no_notes, sb=sb)
 
 
 def _delete_budget_bill(bill_id: int, sb=None) -> None:
@@ -64,7 +103,7 @@ def render_business_settings_tab(
             for c in ["id", "name", "category", "amount", "frequency", "writeoff_date", "active"]
             if c in writeoffs.columns
         ]
-        st.dataframe(writeoffs[show_cols], use_container_width=True, hide_index=True)
+        st.dataframe(writeoffs[show_cols], width="stretch", hide_index=True)
 
         wo_ids = writeoffs["id"].tolist()
         sel_wo_id = st.selectbox("Select Write-Off ID to Edit/Delete", wo_ids, key="sel_wo_id")
@@ -197,78 +236,140 @@ def render_personal_settings_tab(
     categories_df: pd.DataFrame | None = None,
     sb=None,
 ) -> None:
-    """Budgeted items setup with reactive Ongoing/Effective End editing."""
+    """Budgeted items setup with Status filter, reactive Effective End, and rate-change notes."""
     st.subheader("📅 Budgeted Bills & Recurring Items")
 
     if budget_bills is None or budget_bills.empty:
         st.info("No budgeted items yet.")
-        bills_df = pd.DataFrame()
-    else:
-        bills_df = budget_bills.copy()
-        show_cols = [
-            c
-            for c in [
-                "id",
-                "name",
-                "category",
-                "subcategory_name",
-                "amount",
-                "schedule_type",
-                "due_day",
-                "effective_start",
-                "effective_end",
-                "active",
-            ]
-            if c in bills_df.columns
+        return
+
+    today = date.today()
+    bills_df = budget_bills.copy()
+    bills_df["Status"] = bills_df.apply(lambda r: _bill_status(r, today), axis=1)
+
+    show_history = st.checkbox(
+        "Show ended / scheduled / off rows (keeps table focused on current items by default)",
+        value=False,
+        key="show_bill_history",
+    )
+    visible_df = bills_df if show_history else bills_df[bills_df["Status"] == "Active"].copy()
+    if visible_df.empty:
+        visible_df = bills_df.copy()
+
+    show_cols = [
+        c
+        for c in [
+            "id",
+            "Status",
+            "name",
+            "category",
+            "subcategory_name",
+            "amount",
+            "schedule_type",
+            "due_day",
+            "effective_start",
+            "effective_end",
+            "active",
         ]
-        st.dataframe(bills_df[show_cols], use_container_width=True, hide_index=True)
+        if c in visible_df.columns
+    ]
+    st.dataframe(visible_df[show_cols], width="stretch", hide_index=True)
 
-        bill_ids = bills_df["id"].tolist()
-        sel_bill_id = st.selectbox("Select Budgeted Item ID", bill_ids, key="sel_bill_id")
-        brow = bills_df[bills_df["id"] == sel_bill_id].iloc[0]
+    bill_ids = bills_df["id"].tolist()
+    sel_bill_id = st.selectbox("Select Budgeted Item ID", bill_ids, key="sel_bill_id")
+    brow = bills_df[bills_df["id"] == sel_bill_id].iloc[0]
 
-        with st.expander("✏️ Edit Row or Delete Item", expanded=True):
-            cur_eff_s = _safe_date(brow.get("effective_start"), date.today())
-            raw_end = brow.get("effective_end")
-            has_end = raw_end is not None and not (isinstance(raw_end, float) and pd.isna(raw_end)) and not pd.isna(raw_end)
-            cur_eff_e = _safe_date(raw_end, cur_eff_s)
+    with st.expander("🔄 Change Amount Going Forward (Keeps Past Months Unchanged)", expanded=False):
+        with st.form(f"fwd_amount_form_{sel_bill_id}"):
+            f1, f2 = st.columns(2)
+            new_fwd_amt = f1.number_input(
+                "New Amount ($)",
+                min_value=0.0,
+                step=0.01,
+                value=float(brow.get("amount", 0.0)),
+            )
+            fwd_start_date = f2.date_input("Effective Start Date (for new amount)", value=today)
+            series_note = st.text_input(
+                "Rate-change note (optional)",
+                value=f"Rate change from ${float(brow.get('amount', 0.0)):.2f}",
+            )
 
-            ongoing_key = f"bill_ongoing_{sel_bill_id}"
-            end_key = f"bill_eff_end_{sel_bill_id}"
-            if ongoing_key not in st.session_state:
-                st.session_state[ongoing_key] = not has_end
-            if end_key not in st.session_state:
-                st.session_state[end_key] = cur_eff_e
+            if st.form_submit_button("💾 Apply Forward Amount Change"):
+                prev_end = fwd_start_date - timedelta(days=1)
+                prev_start = _safe_date(brow.get("effective_start"), None)
+                if prev_start is not None and prev_end < prev_start:
+                    st.error("New start date must be on or after the current item's start date.")
+                else:
+                    _save_budget_bill(int(sel_bill_id), {"effective_end": prev_end.isoformat()}, sb=sb)
+                    _insert_budget_bill_safe(
+                        {
+                            "name": str(brow.get("name", "")).strip(),
+                            "category": str(brow.get("category", "")).strip(),
+                            "subcategory_name": str(brow.get("subcategory_name", "")).strip(),
+                            "amount": float(new_fwd_amt),
+                            "schedule_type": str(brow.get("schedule_type", "monthly_due_day")),
+                            "due_day": int(brow.get("due_day", 1) or 1),
+                            "active": True,
+                            "effective_start": fwd_start_date.isoformat(),
+                            "effective_end": None,
+                            "notes": series_note.strip(),
+                        },
+                        sb=sb,
+                    )
+                    st.success(f"Closed prior row on {prev_end} and started ${float(new_fwd_amt):.2f} on {fwd_start_date}.")
+                    st.rerun()
 
-            d1, d2, d3 = st.columns([1.2, 1.2, 1.6])
-            b_eff_start = d1.date_input("Effective Start", value=cur_eff_s, key=f"bill_eff_start_{sel_bill_id}")
-            is_ongoing = d2.checkbox("Ongoing (No End Date)", key=ongoing_key)
-            b_eff_end = d3.date_input("Effective End", key=end_key, disabled=is_ongoing)
+    with st.expander("✏️ Edit Row or Delete Item", expanded=True):
+        cur_eff_s = _safe_date(brow.get("effective_start"), today) or today
+        raw_end = brow.get("effective_end")
+        has_end = _safe_date(raw_end, None) is not None
+        cur_eff_e = _safe_date(raw_end, cur_eff_s) or cur_eff_s
 
-            with st.form(f"edit_bill_form_{sel_bill_id}"):
-                c1, c2 = st.columns(2)
-                b_name = c1.text_input("Item Name", value=str(brow.get("name", "")))
-                b_amt = c2.number_input("Amount ($)", min_value=0.0, step=0.01, value=float(brow.get("amount", 0.0)))
+        ongoing_key = f"bill_ongoing_{sel_bill_id}"
+        end_key = f"bill_eff_end_{sel_bill_id}"
+        if ongoing_key not in st.session_state:
+            st.session_state[ongoing_key] = not has_end
+        if end_key not in st.session_state:
+            st.session_state[end_key] = cur_eff_e
 
-                c3, c4 = st.columns(2)
-                b_cat = c3.text_input("Main Category", value=str(brow.get("category", "")))
-                b_sub = c4.text_input("Subcategory", value=str(brow.get("subcategory_name", "")))
+        d1, d2, d3 = st.columns([1.2, 1.2, 1.6])
+        b_eff_start = d1.date_input("Effective Start", value=cur_eff_s, key=f"bill_eff_start_{sel_bill_id}")
+        is_ongoing = d2.checkbox("Ongoing (No End Date)", key=ongoing_key)
+        b_eff_end = d3.date_input("Effective End", key=end_key, disabled=is_ongoing)
 
-                sched_opts = ["monthly_due_day", "weekly"]
-                cur_sched = str(brow.get("schedule_type", "monthly_due_day")).lower()
-                s_idx = sched_opts.index(cur_sched) if cur_sched in sched_opts else 0
+        with st.form(f"edit_bill_form_{sel_bill_id}"):
+            c1, c2 = st.columns(2)
+            b_name = c1.text_input("Item Name", value=str(brow.get("name", "")))
+            b_amt = c2.number_input("Amount ($)", min_value=0.0, step=0.01, value=float(brow.get("amount", 0.0)))
 
-                c5, c6, c7 = st.columns([1.4, 1, 1])
-                b_sched = c5.selectbox("Schedule Type", sched_opts, index=s_idx)
-                b_due = c6.number_input("Calendar Day (1-31)", min_value=1, max_value=31, step=1, value=int(brow.get("due_day", 1) or 1))
-                b_active = c7.checkbox("Active", value=bool(brow.get("active", True)))
+            c3, c4 = st.columns(2)
+            b_cat = c3.text_input("Main Category", value=str(brow.get("category", "")))
+            b_sub = c4.text_input("Subcategory", value=str(brow.get("subcategory_name", "")))
 
-                save_col, del_col = st.columns(2)
-                if save_col.form_submit_button("💾 Save item changes"):
-                    cat_id = get_or_create_category(b_cat.strip(), b_sub.strip(), sb=sb)
+            sched_opts = ["monthly_due_day", "weekly"]
+            cur_sched = str(brow.get("schedule_type", "monthly_due_day")).lower()
+            s_idx = sched_opts.index(cur_sched) if cur_sched in sched_opts else 0
+
+            c5, c6, c7 = st.columns([1.4, 1, 1])
+            b_sched = c5.selectbox("Schedule Type", sched_opts, index=s_idx)
+            b_due = c6.number_input(
+                "Calendar Day (1-31)",
+                min_value=1,
+                max_value=31,
+                step=1,
+                value=int(brow.get("due_day", 1) or 1),
+            )
+            b_active = c7.checkbox("Active", value=bool(brow.get("active", True)))
+
+            save_col, del_col = st.columns(2)
+            if save_col.form_submit_button("💾 Save item changes"):
+                if not is_ongoing and b_eff_end < b_eff_start:
+                    st.error("Effective End must be on or after Effective Start.")
+                else:
                     payload = {
                         "name": b_name.strip(),
-                        "category_id": int(cat_id),
+                        "category": b_cat.strip(),
+                        "subcategory_name": b_sub.strip(),
                         "amount": float(b_amt),
                         "schedule_type": b_sched,
                         "due_day": int(b_due),
@@ -282,12 +383,12 @@ def render_personal_settings_tab(
                     st.success("Saved budgeted item.")
                     st.rerun()
 
-                if del_col.form_submit_button("🗑️ Delete item"):
-                    _delete_budget_bill(int(sel_bill_id), sb=sb)
-                    st.session_state.pop(ongoing_key, None)
-                    st.session_state.pop(end_key, None)
-                    st.success("Deleted budgeted item.")
-                    st.rerun()
+            if del_col.form_submit_button("🗑️ Delete item"):
+                _delete_budget_bill(int(sel_bill_id), sb=sb)
+                st.session_state.pop(ongoing_key, None)
+                st.session_state.pop(end_key, None)
+                st.success("Deleted budgeted item.")
+                st.rerun()
 
     st.divider()
     st.subheader("➕ Add Budgeted Item")
@@ -301,14 +402,14 @@ def render_personal_settings_tab(
         n_amt = a4.number_input("Amount ($)", min_value=0.0, step=0.01)
         n_sched = a5.selectbox("Schedule Type", ["monthly_due_day", "weekly"])
         n_due = a6.number_input("Calendar Day (1-31)", min_value=1, max_value=31, step=1, value=1)
-        n_start = a7.date_input("Effective Start", value=date.today())
+        n_start = a7.date_input("Effective Start", value=today)
 
         if st.form_submit_button("💾 Add Item"):
-            cat_id = get_or_create_category(n_cat.strip(), n_sub.strip(), sb=sb)
-            insert_budget_bill(
+            _insert_budget_bill_safe(
                 {
                     "name": n_name.strip(),
-                    "category_id": int(cat_id),
+                    "category": n_cat.strip(),
+                    "subcategory_name": n_sub.strip(),
                     "amount": float(n_amt),
                     "schedule_type": n_sched,
                     "due_day": int(n_due),
