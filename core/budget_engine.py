@@ -2,6 +2,8 @@ from calendar import monthrange
 from datetime import date, datetime, timedelta
 import pandas as pd
 
+from core.periods import list_period_weeks
+
 
 def resolved_due_date_in_month(year: int, month: int, due_day: int) -> date:
     """Resolve due_day (1-31) to a valid date in (year, month), clamping e.g. 30 -> Feb 28."""
@@ -105,6 +107,67 @@ def category_budget_map_for_week(
             key = (cat, sub)
             out[key] = round(out.get(key, 0.0) + applies, 2)
     return out
+
+
+def category_budget_map_for_month(budget_bills: pd.DataFrame, year: int, month: int) -> dict[tuple[str, str], float]:
+    """Return {(category, subcategory): amount} for a calendar (year, month) without double-counting."""
+    out: dict[tuple[str, str], float] = {}
+    if budget_bills is None or budget_bills.empty:
+        return out
+
+    active = budget_bills[budget_bills["active"] == True].copy()
+    if active.empty:
+        return out
+
+    month_start = date(year, month, 1)
+    month_end = date(year, month, monthrange(year, month)[1])
+    period_weeks = list_period_weeks(year, month)
+    weeks_in_period = max(len(period_weeks), 1)
+
+    for _, row in active.iterrows():
+        cat = str(row.get("category", "Uncategorized") or "Uncategorized").strip()
+        sub = str(row.get("subcategory_name", row.get("name", "General")) or "General").strip()
+        amt = float(row["amount"])
+        sched = str(row.get("schedule_type", "weekly")).strip().lower()
+        eff_start = _parse_date(row.get("effective_start"))
+        eff_end = _parse_date(row.get("effective_end"))
+
+        applies = 0.0
+        if sched == "monthly_due_day":
+            due_day = int(row.get("due_day", 1) or 1)
+            actual_due = resolved_due_date_in_month(year, month, due_day)
+            if (eff_start is None or actual_due >= eff_start) and (
+                eff_end is None or actual_due <= eff_end
+            ):
+                applies = amt
+        elif sched == "per_period":
+            if (eff_start is None or month_end >= eff_start) and (eff_end is None or month_start <= eff_end):
+                applies = amt
+        else:
+            for wk_idx, wk_start in enumerate(period_weeks, start=1):
+                wk_end = wk_start + timedelta(days=6)
+                if eff_start is not None and wk_end < eff_start:
+                    continue
+                if eff_end is not None and wk_start > eff_end:
+                    continue
+                if sched == "weekly":
+                    applies += amt
+                elif sched == "specific_week":
+                    if int(row.get("week_of_period", 1)) == wk_idx:
+                        applies += amt
+                else:
+                    applies += amt / weeks_in_period
+
+        if applies > 0:
+            key = (cat, sub)
+            out[key] = round(out.get(key, 0.0) + applies, 2)
+    return out
+
+
+def compute_monthly_budget_target(budget_bills: pd.DataFrame, year: int, month: int) -> float:
+    """Calculate total budgeted target for a calendar (year, month)."""
+    bmap = category_budget_map_for_month(budget_bills=budget_bills, year=year, month=month)
+    return round(sum(bmap.values()), 2)
 
 
 def compute_weekly_necessities_target(
