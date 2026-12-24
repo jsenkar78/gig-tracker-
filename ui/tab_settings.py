@@ -3,12 +3,11 @@ import pandas as pd
 import streamlit as st
 
 from data.supabase_repo import (
-    delete_budget_bill,
     delete_writeoff,
     get_or_create_category,
+    get_supabase_client,
     insert_budget_bill,
     insert_writeoff,
-    update_budget_bill,
     update_tax_profile,
     update_writeoff,
 )
@@ -31,6 +30,16 @@ def _safe_date(val, fallback: date) -> date:
         return pd.to_datetime(val).date()
     except Exception:
         return fallback
+
+
+def _save_budget_bill(bill_id: int, payload: dict, sb=None) -> None:
+    client = sb or get_supabase_client()
+    client.table("budget_bills").update(payload).eq("id", int(bill_id)).execute()
+
+
+def _delete_budget_bill(bill_id: int, sb=None) -> None:
+    client = sb or get_supabase_client()
+    client.table("budget_bills").delete().eq("id", int(bill_id)).execute()
 
 
 def render_business_settings_tab(
@@ -215,7 +224,6 @@ def render_personal_settings_tab(
             has_end = raw_end is not None and not (isinstance(raw_end, float) and pd.isna(raw_end)) and not pd.isna(raw_end)
             cur_eff_e = _safe_date(raw_end, cur_eff_s)
 
-            # Outside st.form so toggling Ongoing reruns immediately and unlocks Effective End.
             ongoing_key = f"bill_ongoing_{sel_bill_id}"
             end_key = f"bill_eff_end_{sel_bill_id}"
             if ongoing_key not in st.session_state:
@@ -259,14 +267,14 @@ def render_personal_settings_tab(
                         "effective_start": b_eff_start.isoformat(),
                         "effective_end": None if is_ongoing else b_eff_end.isoformat(),
                     }
-                    update_budget_bill(int(sel_bill_id), payload, sb=sb)
+                    _save_budget_bill(int(sel_bill_id), payload, sb=sb)
                     st.session_state.pop(ongoing_key, None)
                     st.session_state.pop(end_key, None)
                     st.success("Saved budgeted item.")
                     st.rerun()
 
                 if del_col.form_submit_button("🗑️ Delete item"):
-                    delete_budget_bill(int(sel_bill_id), sb=sb)
+                    _delete_budget_bill(int(sel_bill_id), sb=sb)
                     st.session_state.pop(ongoing_key, None)
                     st.session_state.pop(end_key, None)
                     st.success("Deleted budgeted item.")
