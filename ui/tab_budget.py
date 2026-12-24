@@ -191,27 +191,28 @@ def render_budget_tab(
         f"${summary['total_variance']:+,.2f}",
         delta=f"${summary['remaining_to_earn']:,.2f} left to earn vs. budget",
     )
-    if period_weeks:
-    pacing_week_ranges = [(ws, ws + timedelta(days=6)) for ws in period_weeks]
-    pacing_weekly_earned = {
-        idx: float(r.get("actual_gross", 0.0))
-        for idx, r in enumerate(weekly_reports, start=1)
-    }
-    pacing_period_earned = float(sum(pacing_weekly_earned.values()))
-    pacing_shifts = (
-        entries[entries["entry_type"] == "Business"]
-        if (entries is not None and not entries.empty and "entry_type" in entries.columns)
-        else entries
-    )
-    render_pacing_panel(
-        period_budget=float(summary["total_necessities"]),
-        period_earned=pacing_period_earned,
-        period_start=period_weeks[0],
-        period_end=period_weeks[-1] + timedelta(days=6),
-        week_ranges=pacing_week_ranges,
-        weekly_earned_map=pacing_weekly_earned,
-        shifts_df=pacing_shifts,
-    )
+        if period_weeks:
+        pacing_week_ranges = [(ws, ws + timedelta(days=6)) for ws in period_weeks]
+        pacing_weekly_earned = {
+            idx: float(r.get("actual_gross", 0.0))
+            for idx, r in enumerate(weekly_reports, start=1)
+        }
+        pacing_period_earned = float(sum(pacing_weekly_earned.values()))
+        pacing_shifts = (
+            entries[entries["entry_type"] == "Business"]
+            if (entries is not None and not entries.empty and "entry_type" in entries.columns)
+            else entries
+        )
+        render_pacing_panel(
+            period_budget=float(summary["total_necessities"]),
+            period_earned=pacing_period_earned,
+            period_start=period_weeks[0],
+            period_end=period_weeks[-1] + timedelta(days=6),
+            week_ranges=pacing_week_ranges,
+            weekly_earned_map=pacing_weekly_earned,
+            shifts_df=pacing_shifts,
+        )
+
 
     st.divider()
     st.subheader(f"🗂️ {picked_label} — Category Budget vs. Actual")
