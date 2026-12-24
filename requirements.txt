@@ -1,3 +1,4 @@
 streamlit
-supabase>=2.10.0
 pandas
+supabase
+google-genai
