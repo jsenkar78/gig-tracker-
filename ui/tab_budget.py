@@ -1,5 +1,5 @@
 from calendar import monthrange
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
@@ -19,6 +19,7 @@ from data.supabase_repo import (
     delete_account_inflow,
     delete_personal_expense,
     delete_reserve_entry,
+    get_or_create_category,
     update_account_inflow,
     update_personal_expense,
     update_reserve_entry,
@@ -176,11 +177,15 @@ def render_budget_tab(
     tax_res_bal = _bucket_balance(yr_res, "Tax Reserve")
     car_res_bal = _bucket_balance(yr_res, "Car Repair Reserve")
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3 = st.columns(3)
     c1.metric("Main Checking", f"${checking_bal:,.2f}")
     c2.metric("Tax Reserve", f"${tax_res_bal:,.2f}")
     c3.metric("Car Repair Reserve", f"${car_res_bal:,.2f}")
-    c4.metric(
+
+    p1, p2, p3 = st.columns(3)
+    p1.metric("Period Budget", f"${summary['total_necessities']:,.2f}")
+    p2.metric("Period Actual Spent", f"${summary['total_actual_spent']:,.2f}")
+    p3.metric(
         "Period Budget Variance",
         f"${summary['total_variance']:+,.2f}",
         delta=f"${summary['remaining_to_earn']:,.2f} left to earn vs. budget",
@@ -251,21 +256,52 @@ def render_budget_tab(
             if period_exp.empty:
                 st.info("No expenses in this period.")
             else:
+                cat_opts = sorted(
+                    set(period_exp["category_name"].dropna().astype(str).tolist())
+                    | (
+                        set(budget_bills["category"].dropna().astype(str).tolist())
+                        if (budget_bills is not None and not budget_bills.empty and "category" in budget_bills.columns)
+                        else set()
+                    )
+                )
+                sub_opts = sorted(
+                    set(period_exp["subcategory_name"].dropna().astype(str).tolist())
+                    | (
+                        set(budget_bills["subcategory_name"].dropna().astype(str).tolist())
+                        if (budget_bills is not None and not budget_bills.empty and "subcategory_name" in budget_bills.columns)
+                        else set()
+                    )
+                )
+
                 cols = ["id", "expense_date", "category_name", "subcategory_name", "merchant", "amount", "notes"]
                 avail = [c for c in cols if c in period_exp.columns]
                 edited = st.data_editor(
                     period_exp[avail].reset_index(drop=True),
                     use_container_width=True,
                     hide_index=True,
-                    disabled=["id", "category_name", "subcategory_name"],
+                    disabled=["id"],
+                    column_config={
+                        "category_name": st.column_config.SelectboxColumn(
+                            "Category", options=cat_opts, required=True
+                        ),
+                        "subcategory_name": st.column_config.SelectboxColumn(
+                            "Subcategory", options=sub_opts, required=True
+                        ),
+                    },
                     key="exp_editor",
                 )
                 if st.button("💾 Save Expense Edits"):
                     for _, row in edited.iterrows():
+                        cat_id = get_or_create_category(
+                            str(row["category_name"]),
+                            str(row["subcategory_name"]),
+                            sb=sb,
+                        )
                         update_personal_expense(
                             int(row["id"]),
                             {
                                 "expense_date": pd.to_datetime(row["expense_date"]).date().isoformat(),
+                                "category_id": int(cat_id),
                                 "merchant": str(row.get("merchant") or "").strip(),
                                 "amount": float(row["amount"]),
                                 "notes": str(row.get("notes") or "").strip(),
