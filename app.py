@@ -103,6 +103,9 @@ if st.session_state["workspace"] == "Personal":
             entries=entries,
             personal_expenses=personal_expenses,
             budget_bills=budget_bills,
+            writeoffs=writeoffs,
+            account_inflows=account_inflows,
+            reserve_ledger=reserve_ledger,
         )
 
 else:
