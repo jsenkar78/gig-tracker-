@@ -33,15 +33,25 @@ def _bucket_balance(res_df: pd.DataFrame, bucket_name: str) -> float:
     return round(ins - outs, 2)
 
 
+def _months_touched_by_week(wk_start: date) -> list[tuple[int, int]]:
+    wk_end = wk_start + timedelta(days=6)
+    months: list[tuple[int, int]] = []
+    cur = wk_start
+    while cur <= wk_end:
+        ym = (cur.year, cur.month)
+        if ym not in months:
+            months.append(ym)
+        cur += timedelta(days=1)
+    return months
+
+
 def _category_budget_map_for_week(
     budget_bills: pd.DataFrame,
     wk_start: date,
     wk_idx: int,
     weeks_in_period: int,
-    year: int,
-    month: int,
 ) -> dict[tuple[str, str], float]:
-    """Return {(category, subcategory): budgeted_amount} for one Monday-Sunday week."""
+    """Return {(category, subcategory): budgeted_amount} for all bills due in [wk_start, wk_start+6]."""
     out: dict[tuple[str, str], float] = {}
     if budget_bills is None or budget_bills.empty:
         return out
@@ -51,6 +61,64 @@ def _category_budget_map_for_week(
         return out
 
     wk_end = wk_start + timedelta(days=6)
+    touched_months = _months_touched_by_week(wk_start)
+
+    for _, row in active.iterrows():
+        cat = str(row.get("category", "Uncategorized") or "Uncategorized").strip()
+        sub = str(row.get("subcategory_name", row.get("name", "General")) or "General").strip()
+        amt = float(row["amount"])
+        sched = str(row.get("schedule_type", "weekly")).strip().lower()
+        eff_start = _parse_date(row.get("effective_start"))
+        eff_end = _parse_date(row.get("effective_end"))
+
+        applies = 0.0
+        if sched == "monthly_due_day":
+            due_day = int(row.get("due_day", 1) or 1)
+            for y_m, m_m in touched_months:
+                actual_due = resolved_due_date_in_month(y_m, m_m, due_day)
+                if wk_start <= actual_due <= wk_end:
+                    if (eff_start is None or actual_due >= eff_start) and (
+                        eff_end is None or actual_due <= eff_end
+                    ):
+                        applies += amt
+        else:
+            if (eff_start is None or wk_end >= eff_start) and (eff_end is None or wk_start <= eff_end):
+                if sched == "weekly":
+                    applies = amt
+                elif sched == "specific_week":
+                    if int(row.get("week_of_period", 1)) == wk_idx:
+                        applies = amt
+                elif sched == "per_period":
+                    applies = amt / max(int(weeks_in_period), 1)
+                else:
+                    applies = amt
+
+        if applies > 0:
+            key = (cat, sub)
+            out[key] = round(out.get(key, 0.0) + applies, 2)
+    return out
+
+
+def _category_budget_map_for_month(
+    budget_bills: pd.DataFrame,
+    year: int,
+    month: int,
+    weeks_in_month: list[date],
+) -> dict[tuple[str, str], float]:
+    """Return {(category, subcategory): budgeted_amount} strictly for calendar (year, month)."""
+    out: dict[tuple[str, str], float] = {}
+    if budget_bills is None or budget_bills.empty:
+        return out
+
+    active = budget_bills[budget_bills["active"] == True].copy()
+    if active.empty:
+        return out
+
+    days_in_month = monthrange(year, month)[1]
+    m_start = date(year, month, 1)
+    m_end = date(year, month, days_in_month)
+    total_weeks = max(len(weeks_in_month), 1)
+
     for _, row in active.iterrows():
         cat = str(row.get("category", "Uncategorized") or "Uncategorized").strip()
         sub = str(row.get("subcategory_name", row.get("name", "General")) or "General").strip()
@@ -64,19 +132,19 @@ def _category_budget_map_for_week(
             due_day = int(row.get("due_day", 1) or 1)
             actual_due = resolved_due_date_in_month(year, month, due_day)
             if (eff_start is None or actual_due >= eff_start) and (eff_end is None or actual_due <= eff_end):
-                if monday_of_week(actual_due) == wk_start:
-                    applies = amt
+                applies = amt
         else:
-            if (eff_start is None or wk_end >= eff_start) and (eff_end is None or wk_start <= eff_end):
-                if sched == "weekly":
-                    applies = amt
-                elif sched == "specific_week":
-                    if int(row.get("week_of_period", 1)) == wk_idx:
-                        applies = amt
-                elif sched == "per_period":
-                    applies = amt / max(int(weeks_in_period), 1)
-                else:
-                    applies = amt
+            for idx, wk_start in enumerate(weeks_in_month, start=1):
+                wk_end = wk_start + timedelta(days=6)
+                if (eff_start is None or wk_end >= eff_start) and (eff_end is None or wk_start <= eff_end):
+                    if sched == "weekly":
+                        applies += amt
+                    elif sched == "specific_week" and int(row.get("week_of_period", 1)) == idx:
+                        applies += amt
+                    elif sched == "per_period":
+                        applies += amt / total_weeks
+                    elif sched not in ("weekly", "specific_week", "per_period"):
+                        applies += amt
 
         if applies > 0:
             key = (cat, sub)
@@ -131,12 +199,11 @@ def render_budget_tab(
     reserve_ledger: pd.DataFrame | None = None,
     sb=None,
 ) -> None:
-    """Render Budget vs. Actual (Overall + Category-Level Weekly & Monthly), Register & Edit/Delete."""
+    """Render Budget vs. Actual (Calendar-Month Income/Budget + Full-Week Expense Windows), Register & Edit/Delete."""
     st.subheader("💰 Budget vs. Actual Spending & Variance Report")
     st.caption(
-        "Anchored to Monday–Sunday weeks. Positive variance = Under Budget (surplus); "
-        "Negative variance = Over Budget (shortfall). Tax & Car Repair Reserve transfers "
-        "reduce Main Checking but are not counted as spending in the comparison below."
+        "Monthly totals, gig income, and tax estimates stay strictly on calendar months (for taxes, Medicaid & assistance). "
+        "Weekly dropdowns include every bill due inside that Monday–Sunday window—even when a week crosses month boundaries."
     )
 
     exp_df = personal_expenses if personal_expenses is not None else pd.DataFrame()
@@ -214,129 +281,117 @@ def render_budget_tab(
         scan_day += timedelta(days=1)
 
     total_weeks_count = max(len(weeks_in_month), 1)
+    monthly_budget_map = _category_budget_map_for_month(
+        budget_bills=budget_bills,
+        year=picked_year,
+        month=picked_month,
+        weeks_in_month=weeks_in_month,
+    )
+    monthly_budget_total = round(sum(monthly_budget_map.values()), 2)
+    monthly_actual_spent = round(float(month_exp["amount"].sum()), 2) if not month_exp.empty else 0.0
+    monthly_variance = round(monthly_budget_total - monthly_actual_spent, 2)
+
+    month_biz = month_df[month_df["entry_type"] == "Business"] if not month_df.empty else pd.DataFrame()
+    month_gross_income = round(float(month_biz["income"].sum()), 2) if not month_biz.empty else 0.0
+    month_mileage_ded = round(float(month_biz["mileage_ded"].sum()), 2) if not month_biz.empty else 0.0
+
+    month_biz_wo = 0.0
+    if writeoffs is not None and not writeoffs.empty:
+        active_wo = writeoffs[writeoffs["active"] == True]
+        for _, w in active_wo.iterrows():
+            amt = float(w["amount"])
+            freq = str(w["frequency"]).strip().lower()
+            if freq == "monthly":
+                month_biz_wo += amt
+            elif freq == "one_time":
+                w_dt = w.get("writeoff_date")
+                if isinstance(w_dt, date) and month_start_date <= w_dt <= month_end_date:
+                    month_biz_wo += amt
+            else:
+                month_biz_wo += amt * (days_in_month / 7.0)
+
+    month_net_profit = month_gross_income - month_mileage_ded - month_biz_wo
+    month_tax = calculate_tax_waterfall(
+        period_net_profit=month_net_profit,
+        weeks_in_period=days_in_month / 7.0,
+        state_code=tax_profile.get("state_code", "OH"),
+        state_rate_override=tax_profile.get("state_rate_override"),
+        city_rate=tax_profile.get("city_rate", 0.025),
+        filing_status=tax_profile.get("filing_status", "Married Filing Jointly"),
+        children_under_17=tax_profile.get("children_under_17", 0),
+        other_dependents=tax_profile.get("other_dependents", 0),
+        other_household_income=tax_profile.get("other_household_income", 0.0),
+    )["total_tax"]
+
     weekly_reports: list[dict] = []
     weekly_budget_maps: dict[date, dict[tuple[str, str], float]] = {}
-    monthly_budget_map: dict[tuple[str, str], float] = {}
 
     for wk_idx, wk_start in enumerate(weeks_in_month, start=1):
         wk_end = wk_start + timedelta(days=6)
-        in_month_start = max(wk_start, month_start_date)
-        in_month_end = min(wk_end, month_end_date)
-        days_in_bucket = (in_month_end - in_month_start).days + 1
-        wk_fraction = days_in_bucket / 7.0
-
         wk_bmap = _category_budget_map_for_week(
             budget_bills=budget_bills,
             wk_start=wk_start,
             wk_idx=wk_idx,
             weeks_in_period=total_weeks_count,
-            year=picked_year,
-            month=picked_month,
         )
         weekly_budget_maps[wk_start] = wk_bmap
-        for k, v in wk_bmap.items():
-            monthly_budget_map[k] = round(monthly_budget_map.get(k, 0.0) + v, 2)
+        wk_budget_total = round(sum(wk_bmap.values()), 2)
 
-        wk_gross = 0.0
-        wk_net_profit = 0.0
-        if not month_df.empty:
-            wk_df = month_df[month_df["week_start"] == wk_start]
-            wk_biz = wk_df[wk_df["entry_type"] == "Business"]
-            wk_gross = float(wk_biz["income"].sum()) if not wk_biz.empty else 0.0
-            wk_mileage_ded = float(wk_biz["mileage_ded"].sum()) if not wk_biz.empty else 0.0
+        wk_exp_df = exp_df[exp_df["week_start"] == wk_start] if not exp_df.empty else pd.DataFrame()
+        wk_spent = round(float(wk_exp_df["amount"].sum()), 2) if not wk_exp_df.empty else 0.0
 
-            wk_biz_wo = 0.0
-            if writeoffs is not None and not writeoffs.empty:
-                active_wo = writeoffs[writeoffs["active"] == True]
-                for _, w in active_wo.iterrows():
-                    amt = float(w["amount"])
-                    freq = str(w["frequency"]).strip().lower()
-                    if freq == "monthly":
-                        wk_biz_wo += amt * (days_in_bucket / float(days_in_month))
-                    elif freq == "one_time":
-                        w_dt = w.get("writeoff_date")
-                        if isinstance(w_dt, date) and in_month_start <= w_dt <= in_month_end:
-                            wk_biz_wo += amt
-                    else:
-                        wk_biz_wo += amt * wk_fraction
+        wk_entries_df = entries[entries["week_start"] == wk_start] if not entries.empty else pd.DataFrame()
+        wk_biz = wk_entries_df[wk_entries_df["entry_type"] == "Business"] if not wk_entries_df.empty else pd.DataFrame()
+        wk_gross = round(float(wk_biz["income"].sum()), 2) if not wk_biz.empty else 0.0
 
-            wk_net_profit = wk_gross - wk_mileage_ded - wk_biz_wo
-
-        wk_tax = calculate_tax_waterfall(
-            period_net_profit=wk_net_profit,
-            weeks_in_period=wk_fraction,
-            state_code=tax_profile.get("state_code", "OH"),
-            state_rate_override=tax_profile.get("state_rate_override"),
-            city_rate=tax_profile.get("city_rate", 0.025),
-            filing_status=tax_profile.get("filing_status", "Married Filing Jointly"),
-            children_under_17=tax_profile.get("children_under_17", 0),
-            other_dependents=tax_profile.get("other_dependents", 0),
-            other_household_income=tax_profile.get("other_household_income", 0.0),
-        )["total_tax"]
-
-        wk_spent = (
-            float(month_exp[month_exp["week_start"] == wk_start]["amount"].sum())
-            if not month_exp.empty
-            else 0.0
+        weekly_reports.append(
+            {
+                "week_start": wk_start,
+                "week_label": f"Wk {wk_idx} ({wk_start.strftime('%b %d')}–{wk_end.strftime('%b %d')})",
+                "necessities_target": wk_budget_total,
+                "actual_spent": wk_spent,
+                "budget_variance": round(wk_budget_total - wk_spent, 2),
+                "actual_gross": wk_gross,
+            }
         )
-
-        wk_eval = evaluate_weekly_necessities(
-            budget_bills=budget_bills,
-            week_index_in_period=wk_idx,
-            weeks_in_period=total_weeks_count,
-            actual_gross_income=wk_gross,
-            actual_tax_set_aside=wk_tax,
-            actual_personal_expenses=wk_spent,
-            week_start=wk_start,
-            year=picked_year,
-            month=picked_month,
-        )
-        wk_eval["week_start"] = wk_start
-        wk_eval["week_label"] = f"Wk {wk_idx} ({wk_start.strftime('%b %d')}–{wk_end.strftime('%b %d')})"
-        weekly_reports.append(wk_eval)
-
-    period_summary = summarize_period_budget(weekly_reports)
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Budgeted Target", f"${period_summary['total_necessities']:,.2f}")
-    m2.metric("Actual Spent", f"${period_summary['total_actual_spent']:,.2f}")
-    m3.metric("Gig Earned", f"${period_summary['total_gross']:,.2f}")
+    m1.metric("Monthly Budget Target", f"${monthly_budget_total:,.2f}")
+    m2.metric("Monthly Actual Spent", f"${monthly_actual_spent:,.2f}")
+    m3.metric("Monthly Gig Income", f"${month_gross_income:,.2f}")
     m4.metric(
-        "Budget vs. Actual",
-        f"${period_summary['total_variance']:+,.2f}",
-        delta="Under Budget" if period_summary["total_variance"] >= 0 else "Over Budget",
+        "Monthly Budget Variance",
+        f"${monthly_variance:+,.2f}",
+        delta="Under Budget" if monthly_variance >= 0 else "Over Budget",
     )
 
     st.divider()
-    st.subheader(f"📊 {picked_label} — Week-by-Week Budget vs. Actual")
+    st.subheader(f"📊 {picked_label} — Week-by-Week Expense & Budget Windows")
+    st.caption("Each week row shows ALL bills due in that Monday–Sunday window (including spillover days).")
 
     table_rows = []
     for r in weekly_reports:
         var_val = r["budget_variance"]
-        status_label = "✅ Under Budget" if var_val >= 0 else "⚠️ Over Budget"
         table_rows.append(
             {
                 "Week": r["week_label"],
-                "Budgeted": f"${r['necessities_target']:,.2f}",
-                "Actual Spent": f"${r['actual_spent']:,.2f}",
+                "Full-Week Budget": f"${r['necessities_target']:,.2f}",
+                "Week Actual Spent": f"${r['actual_spent']:,.2f}",
                 "Variance": f"${var_val:+,.2f}",
-                "Status": status_label,
-                "Gig Earned": f"${r['actual_gross']:,.2f}",
-                "Est. Tax": f"-${r['actual_tax']:,.2f}",
-                "Net Cash Left": f"${r['net_cash_after_outflow']:+,.2f}",
+                "Status": "✅ Under Budget" if var_val >= 0 else "⚠️ Over Budget",
+                "Week Gig (Ref.)": f"${r['actual_gross']:,.2f}",
             }
         )
-
     st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
 
-    with st.expander("🔽 Weekly Category-by-Category Comparison (See Where Each Week Was Over/Under)", expanded=False):
+    with st.expander("🔽 Weekly Category-by-Category Comparison (Full-Week Bills Included)", expanded=False):
         for r in weekly_reports:
             wk_s = r["week_start"]
             st.markdown(
                 f"**{r['week_label']}** — Budgeted: `${r['necessities_target']:,.2f}` | "
                 f"Spent: `${r['actual_spent']:,.2f}` | Variance: `${r['budget_variance']:+,.2f}`"
             )
-            wk_items = month_exp[month_exp["week_start"] == wk_s] if not month_exp.empty else pd.DataFrame()
+            wk_items = exp_df[exp_df["week_start"] == wk_s] if not exp_df.empty else pd.DataFrame()
             wk_comp_df = _build_comparison_df(weekly_budget_maps.get(wk_s, {}), wk_items)
             if wk_comp_df.empty:
                 st.caption("No budgeted items or expenses for this week.")
@@ -354,7 +409,8 @@ def render_budget_tab(
                 )
 
     st.divider()
-    st.subheader(f"🗂️ {picked_label} — Monthly Budget vs. Actual by Category & Subcategory")
+    st.subheader(f"🗂️ {picked_label} — Monthly Budget vs. Actual (Calendar Month Only)")
+    st.caption(f"Estimated monthly tax set-aside (reference): `${month_tax:,.2f}`")
     month_comp_df = _build_comparison_df(monthly_budget_map, month_exp)
     if month_comp_df.empty:
         st.info("No budgeted items or expenses logged for this month yet.")
