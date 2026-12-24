@@ -8,7 +8,6 @@ from data.supabase_repo import (
     get_supabase_client,
     insert_budget_bill,
     insert_writeoff,
-    update_tax_profile,
     update_writeoff,
 )
 
@@ -40,6 +39,16 @@ def _save_budget_bill(bill_id: int, payload: dict, sb=None) -> None:
 def _delete_budget_bill(bill_id: int, sb=None) -> None:
     client = sb or get_supabase_client()
     client.table("budget_bills").delete().eq("id", int(bill_id)).execute()
+
+
+def _save_tax_profile(payload: dict, sb=None) -> None:
+    client = sb or get_supabase_client()
+    existing = client.table("tax_profile").select("id").limit(1).execute()
+    rows = existing.data or []
+    if rows:
+        client.table("tax_profile").update(payload).eq("id", rows[0]["id"]).execute()
+    else:
+        client.table("tax_profile").insert(payload).execute()
 
 
 def render_business_settings_tab(
@@ -177,7 +186,7 @@ def render_business_settings_tab(
                 "other_dependents": int(other_deps),
                 "other_household_income": float(other_inc),
             }
-            update_tax_profile(payload, sb=sb)
+            _save_tax_profile(payload, sb=sb)
             st.session_state["local_tax_profile_override"] = payload
             st.success("Saved tax profile.")
             st.rerun()
