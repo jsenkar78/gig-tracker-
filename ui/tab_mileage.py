@@ -3,7 +3,7 @@ import pandas as pd
 import streamlit as st
 
 from config.irs_rules import PLATFORMS, get_mileage_rate
-from data.supabase_repo import insert_entry
+from data.supabase_repo import delete_entry, insert_entry, update_entry
 
 
 def _elapsed_session_hours(now_dt: datetime) -> float:
@@ -190,3 +190,52 @@ def render_mileage_tab(entries: pd.DataFrame, last_odo: float, sb=None) -> None:
             hide_index=True,
         )
 
+    with st.expander("✏️ Inline Edit Mileage & Shifts", expanded=False):
+        if entries is None or entries.empty:
+            st.info("No mileage entries logged yet.")
+        else:
+            m_cols = [
+                c
+                for c in [
+                    "id",
+                    "entry_date",
+                    "entry_type",
+                    "platform",
+                    "odo_start",
+                    "odo_end",
+                    "hours_worked",
+                    "income",
+                    "notes",
+                ]
+                if c in entries.columns
+            ]
+            recent_entries = entries.sort_values(["entry_date", "id"], ascending=[False, False]).reset_index(drop=True)
+            edited_m = st.data_editor(
+                recent_entries[m_cols],
+                use_container_width=True,
+                hide_index=True,
+                disabled=["id"],
+                key="mileage_editor",
+            )
+            if st.button("💾 Save Mileage Edits"):
+                for _, row in edited_m.iterrows():
+                    update_entry(
+                        int(row["id"]),
+                        {
+                            "entry_date": pd.to_datetime(row["entry_date"]).date().isoformat(),
+                            "entry_type": str(row.get("entry_type", "Business")),
+                            "platform": str(row.get("platform") or "").strip(),
+                            "odo_start": float(row.get("odo_start") or 0.0),
+                            "odo_end": float(row.get("odo_end") or 0.0),
+                            "hours_worked": float(row.get("hours_worked") or 0.0),
+                            "income": float(row.get("income") or 0.0),
+                            "notes": str(row.get("notes") or "").strip(),
+                        },
+                        sb=sb,
+                    )
+                st.success("Saved mileage edits.")
+                st.rerun()
+            del_mid = st.selectbox("Delete shift ID", options=recent_entries["id"].tolist(), key="del_mileage_id")
+            if st.button("🗑️ Delete Selected Shift"):
+                delete_entry(int(del_mid), sb=sb)
+                st.rerun()
