@@ -1,6 +1,13 @@
 from datetime import date, timedelta
+import re
 import pandas as pd
 import streamlit as st
+
+from core.budget_engine import (
+    compute_monthly_budget_target,
+    compute_weekly_necessities_target,
+)
+from core.periods import format_period_label, get_period_key, list_period_weeks
 
 try:
     from google import genai
@@ -9,206 +16,308 @@ except ImportError:
     HAS_GENAI = False
 
 
-def _canonical_deductions_summary(
-    business_write_offs: pd.DataFrame | None,
-    recurring_write_offs: pd.DataFrame | None = None,
-    cutoff: date | None = None,
-) -> tuple[float, float, float, pd.DataFrame]:
-    """Normalize one-off and recurring business write-offs into one total."""
-    one_off_total = 0.0
-    recurring_total = 0.0
+def _to_date_series(df: pd.DataFrame, col: str) -> pd.Series:
+    if df is None or df.empty or col not in df.columns:
+        return pd.Series(dtype="object")
+    return pd.to_datetime(df[col], errors="coerce").dt.date
+
+
+def _add_period_columns(df: pd.DataFrame, date_col: str) -> pd.DataFrame:
+    out = df.copy()
+    parsed = _to_date_series(out, date_col)
+    out["_date"] = parsed
+    out = out[out["_date"].notna()].copy()
+    if out.empty:
+        return out
+    out["month"] = out["_date"].apply(lambda d: d.strftime("%Y-%m"))
+    out["year"] = out["_date"].apply(lambda d: d.year)
+    out["period_num"] = out["_date"].apply(lambda d: get_period_key(d)[1])
+    out["period_key"] = out["_date"].apply(lambda d: f"{get_period_key(d)[0]}-P{get_period_key(d)[1]:02d}")
+    out["weekday"] = out["_date"].apply(lambda d: d.strftime("%A"))
+    return out
+
+
+def _compute_monthly_budget_baseline(budget_bills: pd.DataFrame, ref_date: date | None = None) -> pd.DataFrame:
+    """Monthly outflow baseline from active budget_bills for the reference year."""
+    if budget_bills is None or budget_bills.empty:
+        return pd.DataFrame()
+    anchor = ref_date or date.today()
     rows: list[dict] = []
+    for mo in range(1, 13):
+        yr = anchor.year
+        target = compute_monthly_budget_target(budget_bills, yr, mo)
+        p_weeks = list_period_weeks(yr, mo)
+        wk_sum = 0.0
+        for idx, wk_start in enumerate(p_weeks, start=1):
+            wk_sum += compute_weekly_necessities_target(
+                budget_bills=budget_bills,
+                week_index_in_period=idx,
+                weeks_in_period=max(len(p_weeks), 1),
+                week_start=wk_start,
+                year=yr,
+                month=mo,
+            )
+        rows.append({
+            "year": yr,
+            "month": f"{yr}-{mo:02d}",
+            "period_label": format_period_label(yr, mo),
+            "monthly_budget_target": round(target, 2),
+            "period_weeks_budget_sum": round(wk_sum, 2),
+            "diff_month_vs_period_weeks": round(target - wk_sum, 2),
+        })
+    return pd.DataFrame(rows)
 
-    if business_write_offs is not None and not business_write_offs.empty:
-        wo = business_write_offs.copy()
-        date_col = next((c for c in ("expense_date", "entry_date", "created_at") if c in wo.columns), None)
-        if cutoff is not None and date_col is not None:
-            parsed = pd.to_datetime(wo[date_col], errors="coerce").dt.date
-            wo = wo[parsed.isna() | (parsed >= cutoff)]
-        amt_col = next((c for c in ("amount", "deduction_amount", "write_off_amount") if c in wo.columns), None)
-        if amt_col is not None:
-            wo[amt_col] = pd.to_numeric(wo[amt_col], errors="coerce").fillna(0.0)
-            one_off_total = float(wo[amt_col].sum())
-            label_col = next((c for c in ("category_name", "category", "description", "name") if c in wo.columns), None)
-            for _, r in wo.iterrows():
-                rows.append({
-                    "type": "one_off_write_off",
-                    "item": str(r[label_col]) if label_col else "Business Write-Off",
-                    "amount": float(r[amt_col]),
-                })
 
-    if recurring_write_offs is not None and not recurring_write_offs.empty:
-        rec = recurring_write_offs.copy()
-        if "active" in rec.columns:
-            rec = rec[rec["active"] == True]
-        amt_col = next((c for c in ("amount", "monthly_amount", "deduction_amount") if c in rec.columns), None)
-        if amt_col is not None:
-            rec[amt_col] = pd.to_numeric(rec[amt_col], errors="coerce").fillna(0.0)
-            if "business_use_pct" in rec.columns:
-                pct = pd.to_numeric(rec["business_use_pct"], errors="coerce").fillna(100.0) / 100.0
-                rec["_effective_amount"] = rec[amt_col] * pct
-            else:
-                rec["_effective_amount"] = rec[amt_col]
-            recurring_total = float(rec["_effective_amount"].sum())
-            label_col = next((c for c in ("name", "subcategory_name", "category", "description") if c in rec.columns), None)
-            for _, r in rec.iterrows():
-                rows.append({
-                    "type": "recurring_write_off",
-                    "item": str(r[label_col]) if label_col else "Recurring Write-Off",
-                    "amount": float(r["_effective_amount"]),
-                })
+def _compute_writeoffs_summary(writeoffs: pd.DataFrame | None) -> pd.DataFrame:
+    if writeoffs is None or writeoffs.empty:
+        return pd.DataFrame()
+    wo = writeoffs.copy()
+    wo["amount"] = pd.to_numeric(wo.get("amount", 0.0), errors="coerce").fillna(0.0)
+    if "active" in wo.columns:
+        wo["active_bool"] = wo["active"].fillna(True).astype(bool)
+    else:
+        wo["active_bool"] = True
+    freq_col = "frequency" if "frequency" in wo.columns else None
+    rows: list[dict] = []
+    for _, r in wo.iterrows():
+        freq = str(r[freq_col]).strip().lower() if freq_col else "one_time"
+        amt = float(r["amount"])
+        monthly_equiv = amt if freq == "monthly" else (amt * 4.33 if freq == "weekly" else 0.0)
+        rows.append({
+            "id": r.get("id"),
+            "active": bool(r["active_bool"]),
+            "category": r.get("category", r.get("category_name", "Write-Off")),
+            "description": r.get("description", r.get("name", "")),
+            "frequency": freq,
+            "amount": round(amt, 2),
+            "est_monthly_equiv": round(monthly_equiv, 2),
+        })
+    return pd.DataFrame(rows)
 
-    total_write_offs = one_off_total + recurring_total
-    breakdown_df = pd.DataFrame(rows)
-    return one_off_total, recurring_total, total_write_offs, breakdown_df
+
+def _extract_period_pair(question: str, available_periods: list[int]) -> tuple[int | None, int | None]:
+    q = question.lower()
+    matches = re.findall(r"\bperiod\s*(\d{1,2})\b|\b(?:p|per)\s*(\d{1,2})\b", q)
+    nums = [int(a or b) for a, b in matches if (a or b)]
+    if len(nums) >= 2:
+        return nums[0], nums[1]
+    if "period 1" in q and "5" in q:
+        return 1, 5
+    if 1 in available_periods and 5 in available_periods and ("compare" in q or "vs" in q or "versus" in q):
+        return 1, 5
+    return None, None
+
+
+def _extract_specific_dates(question: str) -> list[str]:
+    return re.findall(r"\b\d{4}-\d{2}-\d{2}\b", question)
 
 
 def _build_data_summary(
     entries: pd.DataFrame,
     personal_expenses: pd.DataFrame,
     budget_bills: pd.DataFrame,
-    lookback_days: int = 180,
-    business_write_offs: pd.DataFrame | None = None,
-    recurring_write_offs: pd.DataFrame | None = None,
-    compliance_summary: dict | None = None,
-) -> tuple[str, pd.DataFrame]:
-    """Use pandas to pre-compute exact metrics so the AI never hallucinates math."""
-    cutoff = date.today() - timedelta(days=lookback_days)
-    lines: list[str] = [f"Analysis window: {cutoff} to {date.today()} ({lookback_days} days)"]
+    writeoffs: pd.DataFrame | None = None,
+    account_inflows: pd.DataFrame | None = None,
+    reserve_ledger: pd.DataFrame | None = None,
+    lookback_days: int = 365,
+    user_question: str = "",
+) -> tuple[str, pd.DataFrame, dict[str, pd.DataFrame]]:
+    """Build deterministic pandas tables so Gemini can answer monthly, period, date, utility, and deduction questions."""
+    today = date.today()
+    cutoff = None if lookback_days <= 0 else (today - timedelta(days=lookback_days))
+    window_label = "ALL TIME" if cutoff is None else f"{cutoff} to {today} ({lookback_days} days)"
+    lines: list[str] = [f"Analysis window: {window_label}"]
+    tables: dict[str, pd.DataFrame] = {}
 
-    # 1. Spending by month + category + subcategory
-    export_df = pd.DataFrame()
-    if personal_expenses is not None and not personal_expenses.empty:
+    exp_period = pd.DataFrame()
+    if personal_expenses is not None and not personal_expenses.empty and "expense_date" in personal_expenses.columns:
         exp = personal_expenses.copy()
-        if "expense_date" in exp.columns:
-            parsed_exp = pd.to_datetime(exp["expense_date"], errors="coerce").dt.date
-            exp = exp[parsed_exp.notna() & (parsed_exp >= cutoff)].copy()
-            exp["expense_date"] = parsed_exp[exp.index]
-        if not exp.empty:
-            exp["month"] = exp["expense_date"].apply(lambda d: d.strftime("%Y-%m"))
-            exp["weekday"] = exp["expense_date"].apply(lambda d: d.strftime("%A"))
-            group_cols = [c for c in ("month", "category_name", "subcategory_name") if c in exp.columns]
-            if group_cols and "amount" in exp.columns:
-                exp["amount"] = pd.to_numeric(exp["amount"], errors="coerce").fillna(0.0)
-                cat_month = (
-                    exp.groupby(group_cols, as_index=False)["amount"]
-                    .sum()
-                    .sort_values(group_cols[:1] + ["amount"], ascending=[False, False])
-                )
-                lines.append("\n### Personal Expenses by Month / Category / Subcategory")
-                lines.append(cat_month.to_csv(index=False))
-                export_df = cat_month
+        exp["amount"] = pd.to_numeric(exp.get("amount", 0.0), errors="coerce").fillna(0.0)
+        if "category_name" not in exp.columns:
+            exp["category_name"] = exp.get("category", "Uncategorized")
+        if "subcategory_name" not in exp.columns:
+            exp["subcategory_name"] = "General"
+        exp_period = _add_period_columns(exp, "expense_date")
+        if cutoff is not None and not exp_period.empty:
+            exp_period = exp_period[exp_period["_date"] >= cutoff].copy()
 
-    # 2. Active budget targets
-    if budget_bills is not None and not budget_bills.empty:
-        act_b = budget_bills.copy()
-        if "active" in act_b.columns:
-            act_b = act_b[act_b["active"] == True]
-        if not act_b.empty:
-            cols = [c for c in ["category", "subcategory_name", "amount", "schedule_type", "due_day"] if c in act_b.columns]
-            lines.append("\n### Active Budget Targets")
-            lines.append(act_b[cols].to_csv(index=False))
+    # 1. Monthly Outflow vs. Period Outflow (Actuals + Budget Baseline)
+    budget_baseline = _compute_monthly_budget_baseline(budget_bills, ref_date=today)
+    if not budget_baseline.empty:
+        lines.append("\n### Monthly Budget Baseline vs. Period-Weeks Sum")
+        lines.append(budget_baseline.to_csv(index=False))
+        tables["budget_baseline"] = budget_baseline
 
-    # 3. Gig income & productivity by day of week + calendar month
-    total_gross = 0.0
-    total_mileage_ded = 0.0
-    if entries is not None and not entries.empty:
+    if not exp_period.empty:
+        by_month = (
+            exp_period.groupby("month", as_index=False)["amount"]
+            .sum()
+            .rename(columns={"amount": "monthly_actual_outflow"})
+            .sort_values("month", ascending=False)
+        )
+        by_period = (
+            exp_period.groupby(["year", "period_num", "period_key"], as_index=False)
+            .agg(
+                period_actual_outflow=("amount", "sum"),
+                min_date=("_date", "min"),
+                max_date=("_date", "max"),
+                tx_count=("amount", "count"),
+            )
+            .sort_values(["year", "period_num"], ascending=[False, False])
+        )
+        lines.append("\n### Actual Outflow by Calendar Month")
+        lines.append(by_month.to_csv(index=False))
+        lines.append("\n### Actual Outflow by Monday-Anchored Period (with Period Dates)")
+        lines.append(by_period.to_csv(index=False))
+        tables["monthly_outflow"] = by_month
+        tables["period_outflow"] = by_period
+
+        cat_month = (
+            exp_period.groupby(["month", "category_name", "subcategory_name"], as_index=False)["amount"]
+            .sum()
+            .sort_values(["month", "amount"], ascending=[False, False])
+        )
+        lines.append("\n### Spending by Month / Category / Subcategory")
+        lines.append(cat_month.to_csv(index=False))
+        tables["spending_by_month"] = cat_month
+
+        cat_period = (
+            exp_period.groupby(["year", "period_num", "category_name", "subcategory_name"], as_index=False)["amount"]
+            .sum()
+            .sort_values(["year", "period_num", "amount"], ascending=[False, False, False])
+        )
+        tables["spending_by_period"] = cat_period
+
+        # 2. Period-vs-Period Comparison (e.g., Period 1 vs Period 5)
+        avail_periods = sorted(exp_period["period_num"].unique().tolist())
+        p_a, p_b = _extract_period_pair(user_question, avail_periods)
+        if p_a is not None and p_b is not None:
+            df_a = (
+                exp_period[exp_period["period_num"] == p_a]
+                .groupby(["category_name", "subcategory_name"], as_index=False)["amount"]
+                .sum()
+                .rename(columns={"amount": f"period_{p_a}_spent"})
+            )
+            df_b = (
+                exp_period[exp_period["period_num"] == p_b]
+                .groupby(["category_name", "subcategory_name"], as_index=False)["amount"]
+                .sum()
+                .rename(columns={"amount": f"period_{p_b}_spent"})
+            )
+            comp = pd.merge(df_a, df_b, on=["category_name", "subcategory_name"], how="outer").fillna(0.0)
+            col_a = f"period_{p_a}_spent"
+            col_b = f"period_{p_b}_spent"
+            comp["diff_b_minus_a"] = (comp[col_b] - comp[col_a]).round(2)
+            comp["pct_change"] = comp.apply(
+                lambda r: round(((r[col_b] - r[col_a]) / r[col_a]) * 100.0, 1) if r[col_a] > 0 else None,
+                axis=1,
+            )
+            comp = comp.sort_values("diff_b_minus_a", ascending=False)
+            lines.append(f"\n### Comparison: Period {p_a} vs. Period {p_b} (Category / Subcategory)")
+            lines.append(comp.to_csv(index=False))
+            tables["period_comparison"] = comp
+
+        # 3. Last 12 Months Utilities Summary
+        yr_cutoff = today - timedelta(days=365)
+        util = exp_period[
+            (exp_period["_date"] >= yr_cutoff)
+            & (exp_period["category_name"].astype(str).str.lower().str.contains("utilit"))
+        ]
+        if not util.empty:
+            util_sum = (
+                util.groupby(["month", "subcategory_name"], as_index=False)["amount"]
+                .sum()
+                .sort_values(["month", "amount"], ascending=[False, False])
+            )
+            lines.append("\n### Utilities Spending (Last 365 Days)")
+            lines.append(f"Total Utilities (365d): {util['amount'].sum():.2f}")
+            lines.append(util_sum.to_csv(index=False))
+            tables["utilities_365d"] = util_sum
+
+    # 4. Gig Income (Daily, Period, Calendar Month)
+    if entries is not None and not entries.empty and "entry_date" in entries.columns:
         biz = entries.copy()
         if "entry_type" in biz.columns:
             biz = biz[biz["entry_type"] == "Business"]
-        if "entry_date" in biz.columns:
-            parsed_biz = pd.to_datetime(biz["entry_date"], errors="coerce").dt.date
-            biz = biz[parsed_biz.notna() & (parsed_biz >= cutoff)].copy()
-            biz["entry_date"] = parsed_biz[biz.index]
-        if not biz.empty:
-            biz["weekday"] = biz["entry_date"].apply(lambda d: d.strftime("%A"))
-            biz["month"] = biz["entry_date"].apply(lambda d: d.strftime("%Y-%m"))
+        biz_p = _add_period_columns(biz, "entry_date")
+        if cutoff is not None and not biz_p.empty:
+            biz_p = biz_p[biz_p["_date"] >= cutoff].copy()
+        if not biz_p.empty:
             for col in ("income", "miles", "mileage_ded", "hours_worked"):
-                if col in biz.columns:
-                    biz[col] = pd.to_numeric(biz[col], errors="coerce").fillna(0.0)
-                else:
-                    biz[col] = 0.0
+                biz_p[col] = pd.to_numeric(biz_p.get(col, 0.0), errors="coerce").fillna(0.0)
 
-            total_gross = float(biz["income"].sum())
-            total_mileage_ded = float(biz["mileage_ded"].sum())
+            specific_dates = _extract_specific_dates(user_question)
+            if specific_dates:
+                day_matches = biz_p[biz_p["_date"].astype(str).isin(specific_dates)]
+                if not day_matches.empty:
+                    cols = [c for c in ["_date", "platform", "income", "miles", "mileage_ded", "hours_worked", "notes"] if c in day_matches.columns]
+                    lines.append("\n### Exact Date Income Lookup")
+                    lines.append(day_matches[cols].to_csv(index=False))
 
-            by_day = biz.groupby("weekday", as_index=False).agg(
-                shifts=("id", "count") if "id" in biz.columns else ("income", "count"),
-                income=("income", "sum"),
-                miles=("miles", "sum"),
-                hours=("hours_worked", "sum"),
+            inc_period = (
+                biz_p.groupby(["year", "period_num", "period_key"], as_index=False)
+                .agg(
+                    gross_income=("income", "sum"),
+                    miles=("miles", "sum"),
+                    mileage_ded=("mileage_ded", "sum"),
+                    hours=("hours_worked", "sum"),
+                )
+                .sort_values(["year", "period_num"], ascending=[False, False])
             )
-            by_day["$/hr"] = (by_day["income"] / by_day["hours"].replace(0, pd.NA)).round(2)
-            by_day["$/mi"] = (by_day["income"] / by_day["miles"].replace(0, pd.NA)).round(2)
-            lines.append("\n### Business Driving Productivity by Day of Week")
-            lines.append(by_day.to_csv(index=False))
-
-            by_month = biz.groupby("month", as_index=False).agg(
-                income=("income", "sum"),
-                miles=("miles", "sum"),
-                mileage_ded=("mileage_ded", "sum"),
-                hours=("hours_worked", "sum"),
+            inc_month = (
+                biz_p.groupby("month", as_index=False)
+                .agg(
+                    gross_income=("income", "sum"),
+                    miles=("miles", "sum"),
+                    mileage_ded=("mileage_ded", "sum"),
+                    hours=("hours_worked", "sum"),
+                )
+                .sort_values("month", ascending=False)
             )
-            lines.append("\n### Business Summary by Calendar Month")
-            lines.append(by_month.to_csv(index=False))
+            lines.append("\n### Business Income by Period")
+            lines.append(inc_period.to_csv(index=False))
+            lines.append("\n### Business Income by Calendar Month")
+            lines.append(inc_month.to_csv(index=False))
+            tables["income_by_period"] = inc_period
+            tables["income_by_month"] = inc_month
 
-    # 4. Canonical Deductions / Write-Offs & Schedule C Reconciliation
-    one_off_wo, recurring_wo, total_wo, wo_df = _canonical_deductions_summary(
-        business_write_offs=business_write_offs,
-        recurring_write_offs=recurring_write_offs,
-        cutoff=cutoff,
-    )
-    if compliance_summary:
-        gross = float(compliance_summary.get("gross_income", total_gross))
-        mileage = float(compliance_summary.get("mileage_deduction", total_mileage_ded))
-        table_wo = float(compliance_summary.get("business_write_offs", total_wo))
-        est_net = float(compliance_summary.get("est_schedule_c_net_profit", gross - mileage - table_wo))
-        lines.append("\n### Canonical Schedule C / Deductions Summary (Single Source of Truth)")
-        lines.append(
-            pd.DataFrame([{
-                "gross_income": round(gross, 2),
-                "mileage_deduction": round(mileage, 2),
-                "one_off_write_offs": round(one_off_wo, 2),
-                "recurring_write_offs": round(recurring_wo, 2),
-                "table_business_write_offs": round(table_wo, 2),
-                "total_deductions_and_write_offs": round(mileage + max(total_wo, table_wo), 2),
-                "est_schedule_c_net_profit": round(est_net, 2),
-            }]).to_csv(index=False)
-        )
-    else:
-        est_net = total_gross - total_mileage_ded - total_wo
-        lines.append("\n### Canonical Deductions & Write-Offs Summary")
-        lines.append(
-            pd.DataFrame([{
-                "gross_income": round(total_gross, 2),
-                "mileage_deduction": round(total_mileage_ded, 2),
-                "one_off_write_offs": round(one_off_wo, 2),
-                "recurring_write_offs": round(recurring_wo, 2),
-                "total_write_offs": round(total_wo, 2),
-                "est_schedule_c_net_profit": round(est_net, 2),
-            }]).to_csv(index=False)
-        )
+    # 5. Business Write-Offs / Deductions (One-Off + Recurring)
+    wo_summary = _compute_writeoffs_summary(writeoffs)
+    if not wo_summary.empty:
+        lines.append("\n### Business Write-Offs / Deductions (Active & Historical)")
+        lines.append(wo_summary.to_csv(index=False))
+        tables["writeoffs"] = wo_summary
 
-    if not wo_df.empty:
-        lines.append("\n### Deduction & Write-Off Line Items (Deductions == Write-Offs)")
-        lines.append(wo_df.to_csv(index=False))
+    # 6. Optional Inflows & Reserves
+    if account_inflows is not None and not account_inflows.empty:
+        inf = account_inflows.copy()
+        inf["amount"] = pd.to_numeric(inf.get("amount", 0.0), errors="coerce").fillna(0.0)
+        lines.append(f"\n### Account Inflows Total: {inf['amount'].sum():.2f} ({len(inf)} rows)")
+    if reserve_ledger is not None and not reserve_ledger.empty:
+        res_df = reserve_ledger.copy()
+        res_df["amount"] = pd.to_numeric(res_df.get("amount", 0.0), errors="coerce").fillna(0.0)
+        lines.append(f"\n### Reserve Ledger Total: {res_df['amount'].sum():.2f} ({len(res_df)} rows)")
 
-    return "\n".join(lines), export_df
+    export_df = tables.get("period_comparison")
+    if export_df is None or export_df.empty:
+        export_df = tables.get("spending_by_month", pd.DataFrame())
+
+    return "\n".join(lines), export_df, tables
 
 
 def render_assistant_tab(
     entries: pd.DataFrame,
     personal_expenses: pd.DataFrame | None = None,
     budget_bills: pd.DataFrame | None = None,
-    business_write_offs: pd.DataFrame | None = None,
-    recurring_write_offs: pd.DataFrame | None = None,
-    compliance_summary: dict | None = None,
+    writeoffs: pd.DataFrame | None = None,
+    account_inflows: pd.DataFrame | None = None,
+    reserve_ledger: pd.DataFrame | None = None,
 ) -> None:
-    """Interactive on-demand AI analyst backed by exact pandas summaries."""
-    st.subheader("🤖 Ask AI — On-Demand Budget & Driving Analyst")
+    """Interactive on-demand AI analyst backed by deterministic period, monthly, date, and write-off tables."""
+    st.subheader("🤖 Ask AI — On-Demand Budget, Period & Driving Analyst")
     st.caption(
-        "Python calculates your exact totals from Supabase first, then Gemini analyzes them. "
-        "Nothing is saved permanently unless you download it."
+        "Python computes monthly vs. period baselines, period comparisons, utilities, and write-offs first, "
+        "then Gemini explains them in plain English."
     )
 
     api_key = st.secrets.get("GEMINI_API_KEY", "")
@@ -224,23 +333,23 @@ def render_assistant_tab(
 
     lookback = st.selectbox(
         "Data window to analyze",
-        [30, 90, 180, 365],
-        index=1,
-        format_func=lambda d: f"Last {d} days",
+        [30, 90, 180, 365, 0],
+        index=3,
+        format_func=lambda d: "All time" if d == 0 else f"Last {d} days",
         key="ai_lookback_days",
     )
 
     st.caption("Quick prompts:")
     q1, q2, q3 = st.columns(3)
     preset = None
-    if q1.button("Cutbacks (Groceries / Ent.)", use_container_width=True):
-        preset = "Break down what I spent in Entertainment and Groceries compared to my budget and suggest where I can cut costs."
-    if q2.button("Most Productive Day", use_container_width=True):
-        preset = "Which day of the week is consistently my most productive based on $/hr, $/mi, and total income?"
-    if q3.button("Overall Spending Check", use_container_width=True):
-        preset = "Summarize my biggest spending categories, any unbudgeted leaks, and how my gig income compares."
+    if q1.button("Monthly vs. Period Outflow", use_container_width=True):
+        preset = "Compare my monthly budget baseline and monthly actual outflow against my Monday-anchored period totals and dates."
+    if q2.button("Compare Period 1 vs. 5", use_container_width=True):
+        preset = "Compare my spending analysis of Period 1 vs. Period 5 and explain why expenses were higher or lower by category."
+    if q3.button("Utilities (12m) & Sch. C", use_container_width=True):
+        preset = "Summarize my utilities over the last 365 days and my Schedule C income, mileage, and recurring write-offs."
 
-    user_q = st.chat_input("Ask anything about your budget, expenses, or driving...")
+    user_q = st.chat_input("Ask anything: monthly outflow, Period 1 vs 5, specific date income, utilities, deductions...")
     prompt = preset or user_q
 
     if "ai_history" not in st.session_state:
@@ -257,31 +366,33 @@ def render_assistant_tab(
 
         exp_df = personal_expenses if personal_expenses is not None else pd.DataFrame()
         b_df = budget_bills if budget_bills is not None else pd.DataFrame()
-        summary_text, export_df = _build_data_summary(
+        summary_text, export_df, tables = _build_data_summary(
             entries=entries,
             personal_expenses=exp_df,
             budget_bills=b_df,
+            writeoffs=writeoffs,
+            account_inflows=account_inflows,
+            reserve_ledger=reserve_ledger,
             lookback_days=lookback,
-            business_write_offs=business_write_offs,
-            recurring_write_offs=recurring_write_offs,
-            compliance_summary=compliance_summary,
+            user_question=prompt,
         )
 
         full_prompt = (
-            "You are a concise, practical personal finance and gig-driving analyst. "
-            "Treat 'deductions' and 'write-offs' as the same bucket in Schedule C reporting. "
-            "Use ONLY the exact verified CSV numbers below. Never invent numbers or omit "
-            "mileage, one-off write-offs, or recurring write-offs when reporting net profit.\n\n"
+            "You are a concise, accurate personal finance and gig-driving analyst. "
+            "Treat 'deductions' and 'write-offs' consistently for Schedule C. "
+            "Clearly distinguish calendar-month outflows from Monday-anchored period dates. "
+            "When comparing two periods (like Period 1 vs Period 5), cite the exact dollar and % differences "
+            "and highlight the top category/subcategory drivers. Use ONLY the verified CSV tables below.\n\n"
             f"{summary_text}\n\n"
             f"User question: {prompt}"
         )
 
         with st.chat_message("assistant"):
-            with st.spinner("Analyzing your numbers..."):
+            with st.spinner("Analyzing your periods, months, and write-offs..."):
                 try:
                     client = genai.Client(api_key=api_key)
                     resp = client.models.generate_content(
-                        model="gemini-3.5-flash-lite",
+                        model="gemini-2.5-flash",
                         contents=full_prompt,
                     )
                     answer = resp.text or "No response returned."
@@ -290,6 +401,10 @@ def render_assistant_tab(
 
             st.markdown(answer)
             st.session_state["ai_history"].append({"role": "assistant", "content": answer})
+
+            if "period_comparison" in tables and not tables["period_comparison"].empty:
+                with st.expander("📊 Period Comparison Table (CSV Source)"):
+                    st.dataframe(tables["period_comparison"], hide_index=True, use_container_width=True)
 
             if not export_df.empty:
                 st.download_button(
