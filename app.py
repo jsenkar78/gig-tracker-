@@ -11,6 +11,7 @@ from data.supabase_repo import (
     load_tax_profile,
     load_writeoffs,
 )
+from ui.tab_assistant import render_assistant_tab
 from ui.tab_breakdown import render_breakdown_tab
 from ui.tab_budget import render_budget_tab
 from ui.tab_entry import render_entry_tab
@@ -61,11 +62,12 @@ if "local_tax_profile_override" in st.session_state:
 last_odo = float(entries.sort_values("entry_date").iloc[-1]["odo_end"]) if not entries.empty else 0.0
 
 if st.session_state["workspace"] == "Personal":
-    tab_p_entry, tab_p_budget, tab_p_settings = st.tabs(
+    tab_p_entry, tab_p_budget, tab_p_settings, tab_p_ai = st.tabs(
         [
             "➕ Deposits, Reserves & Expenses",
-            "🏦 Checking Ledger & Budget",
+            "🏦 Period Budget & Ledger",
             "🏷️ Categories & Budget Setup",
+            "🤖 Ask AI",
         ]
     )
 
@@ -94,6 +96,13 @@ if st.session_state["workspace"] == "Personal":
             budget_bills=budget_bills,
             categories_df=categories_df,
             sb=sb,
+        )
+
+    with tab_p_ai:
+        render_assistant_tab(
+            entries=entries,
+            personal_expenses=personal_expenses,
+            budget_bills=budget_bills,
         )
 
 else:
