@@ -3,91 +3,70 @@ import pandas as pd
 import streamlit as st
 
 from data.supabase_repo import (
+    delete_budget_bill,
     delete_writeoff,
-    get_supabase_client,
+    get_or_create_category,
     insert_budget_bill,
     insert_writeoff,
+    save_tax_profile,
+    update_budget_bill,
     update_writeoff,
 )
 
-US_STATES = [
-    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA",
-    "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD",
-    "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ",
-    "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC",
-    "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
-]
-
-ALLOWED_BILL_COLUMNS = {
-    "name",
-    "category",
-    "subcategory_name",
-    "amount",
-    "schedule_type",
-    "due_day",
-    "active",
-    "effective_start",
-    "effective_end",
-    "notes",
-}
-
 
 def _safe_date(val, fallback: date | None) -> date | None:
-    if val is None or (isinstance(val, float) and pd.isna(val)) or pd.isna(val):
+    if val is None:
         return fallback
+    try:
+        if pd.isna(val):
+            return fallback
+    except Exception:
+        pass
     if isinstance(val, date):
         return val
     try:
-        return pd.to_datetime(val).date()
+        ts = pd.to_datetime(val, errors="coerce")
+        if pd.notna(ts):
+            return ts.date()
     except Exception:
-        return fallback
+        pass
+    return fallback
 
 
 def _bill_status(row: pd.Series, today: date) -> str:
     if not bool(row.get("active", True)):
-        return "Off"
-    eff_s = _safe_date(row.get("effective_start"), None)
-    eff_e = _safe_date(row.get("effective_end"), None)
-    if eff_s is not None and today < eff_s:
+        return "Inactive"
+    es = _safe_date(row.get("effective_start"), None)
+    ee = _safe_date(row.get("effective_end"), None)
+    if es is not None and today < es:
         return "Scheduled"
-    if eff_e is not None and today > eff_e:
+    if ee is not None and today > ee:
         return "Ended"
     return "Active"
 
 
 def _clean_bill_payload(payload: dict) -> dict:
-    return {k: v for k, v in payload.items() if k in ALLOWED_BILL_COLUMNS}
+    out = dict(payload)
+    for k in ("effective_start", "effective_end"):
+        if k in out and isinstance(out[k], date):
+            out[k] = out[k].isoformat()
+    return out
 
 
 def _save_budget_bill(bill_id: int, payload: dict, sb=None) -> None:
-    client = sb or get_supabase_client()
-    clean = _clean_bill_payload(payload)
-    client.table("budget_bills").update(clean).eq("id", int(bill_id)).execute()
+    update_budget_bill(int(bill_id), _clean_bill_payload(payload), sb=sb)
 
 
 def _insert_budget_bill_safe(payload: dict, sb=None) -> None:
-    clean = _clean_bill_payload(payload)
-    try:
-        insert_budget_bill(clean, sb=sb)
-    except Exception:
-        # Fallback if the budget_bills table does not have a `notes` column yet.
-        no_notes = {k: v for k, v in clean.items() if k != "notes"}
-        insert_budget_bill(no_notes, sb=sb)
+    insert_budget_bill(_clean_bill_payload(payload), sb=sb)
 
 
 def _delete_budget_bill(bill_id: int, sb=None) -> None:
-    client = sb or get_supabase_client()
-    client.table("budget_bills").delete().eq("id", int(bill_id)).execute()
+    delete_budget_bill(int(bill_id), sb=sb)
 
 
 def _save_tax_profile(payload: dict, sb=None) -> None:
-    client = sb or get_supabase_client()
-    existing = client.table("tax_profile").select("id").limit(1).execute()
-    rows = existing.data or []
-    if rows:
-        client.table("tax_profile").update(payload).eq("id", rows[0]["id"]).execute()
-    else:
-        client.table("tax_profile").insert(payload).execute()
+    save_tax_profile(payload, sb=sb)
 
 
 def render_business_settings_tab(
@@ -95,139 +74,82 @@ def render_business_settings_tab(
     tax_profile: dict,
     sb=None,
 ) -> None:
-    """Business write-offs and tax profile configuration."""
-    st.subheader("💼 Business Write-Offs")
-    if writeoffs is not None and not writeoffs.empty:
-        show_cols = [
-            c
-            for c in ["id", "name", "category", "amount", "frequency", "writeoff_date", "active"]
-            if c in writeoffs.columns
-        ]
-        st.dataframe(writeoffs[show_cols], width="stretch", hide_index=True)
+    """Manage recurring/one-off Schedule C write-offs and tax profile."""
+    st.subheader("💼 Tax Profile")
+    with st.form("tax_profile_form"):
+        c1, c2, c3 = st.columns(3)
+        filing_status = c1.selectbox(
+            "Filing Status",
+            ["single", "married_joint", "married_separate", "head_of_household"],
+            index=0
+            if str(tax_profile.get("filing_status", "single")) == "single"
+            else 1,
+        )
+        state_rate = c2.number_input(
+            "State Tax Rate (%)",
+            min_value=0.0,
+            max_value=20.0,
+            value=float(tax_profile.get("state_tax_rate", 3.5)),
+            step=0.1,
+        )
+        local_rate = c3.number_input(
+            "Local / City Tax Rate (%)",
+            min_value=0.0,
+            max_value=10.0,
+            value=float(tax_profile.get("local_tax_rate", 2.5)),
+            step=0.1,
+        )
+        if st.form_submit_button("💾 Save Tax Profile"):
+            payload = dict(tax_profile)
+            payload["filing_status"] = filing_status
+            payload["state_tax_rate"] = float(state_rate)
+            payload["local_tax_rate"] = float(local_rate)
+            try:
+                _save_tax_profile(payload, sb=sb)
+                st.session_state["local_tax_profile_override"] = payload
+                st.success("✅ Tax profile saved.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not save tax profile: {exc}")
 
-        wo_ids = writeoffs["id"].tolist()
-        sel_wo_id = st.selectbox("Select Write-Off ID to Edit/Delete", wo_ids, key="sel_wo_id")
-        wrow = writeoffs[writeoffs["id"] == sel_wo_id].iloc[0]
-
-        with st.expander("✏️ Edit or Delete Write-Off", expanded=False):
-            with st.form("edit_writeoff_form"):
-                e1, e2, e3 = st.columns(3)
-                new_name = e1.text_input("Name", value=str(wrow.get("name", "")))
-                new_cat = e2.text_input("Category", value=str(wrow.get("category", "")))
-                new_amt = e3.number_input("Amount ($)", min_value=0.0, step=1.0, value=float(wrow.get("amount", 0.0)))
-
-                f1, f2, f3 = st.columns(3)
-                freq_opts = ["weekly", "monthly", "one_time"]
-                cur_freq = str(wrow.get("frequency", "weekly")).lower()
-                freq_idx = freq_opts.index(cur_freq) if cur_freq in freq_opts else 0
-                new_freq = f1.selectbox("Frequency", freq_opts, index=freq_idx)
-                new_active = f2.checkbox("Active", value=bool(wrow.get("active", True)))
-                cur_wdate = _safe_date(wrow.get("writeoff_date"), date.today())
-                new_wdate = f3.date_input("Date (for one-time write-offs)", value=cur_wdate)
-
-                s_col, d_col = st.columns(2)
-                if s_col.form_submit_button("💾 Save Write-Off"):
-                    update_writeoff(
-                        int(sel_wo_id),
+    st.divider()
+    st.subheader("🧾 Business Write-Offs / Deductions")
+    with st.form("add_writeoff_form", clear_on_submit=True):
+        w1, w2, w3, w4 = st.columns(4)
+        w_name = w1.text_input("Item / Description", placeholder="e.g. Gridwise, Phone %")
+        w_cat = w2.text_input("Category", value="Software & Apps")
+        w_amt = w3.number_input("Amount ($)", min_value=0.0, step=0.01)
+        w_freq = w4.selectbox("Frequency", ["monthly", "weekly", "one_time"])
+        if st.form_submit_button("➕ Add Write-Off"):
+            if not w_name.strip() or float(w_amt) <= 0:
+                st.error("Enter a description and an amount greater than $0.00.")
+            else:
+                try:
+                    insert_writeoff(
                         {
-                            "name": new_name.strip(),
-                            "category": new_cat.strip(),
-                            "amount": float(new_amt),
-                            "frequency": new_freq,
-                            "active": bool(new_active),
-                            "writeoff_date": new_wdate.isoformat(),
+                            "name": w_name.strip(),
+                            "category": w_cat.strip() or "Write-Off",
+                            "amount": float(w_amt),
+                            "frequency": w_freq,
+                            "active": True,
                         },
                         sb=sb,
                     )
-                    st.success("Saved write-off.")
+                    st.success(f"✅ Added write-off: {w_name.strip()}")
                     st.rerun()
-                if d_col.form_submit_button("🗑️ Delete Write-Off"):
-                    delete_writeoff(int(sel_wo_id), sb=sb)
-                    st.success("Deleted write-off.")
-                    st.rerun()
-    else:
-        st.info("No business write-offs configured yet.")
+                except Exception as exc:
+                    st.error(f"Could not save write-off: {exc}")
 
-    with st.expander("➕ Add Business Write-Off", expanded=False):
-        with st.form("add_writeoff_form", clear_on_submit=True):
-            a1, a2, a3 = st.columns(3)
-            wname = a1.text_input("Name")
-            wcat = a2.text_input("Category", value="Supplies")
-            wamt = a3.number_input("Amount ($)", min_value=0.0, step=1.0)
-
-            b1, b2, b3 = st.columns(3)
-            wfreq = b1.selectbox("Frequency", ["weekly", "monthly", "one_time"])
-            wactive = b2.checkbox("Active", value=True)
-            wdate = b3.date_input("Date", value=date.today())
-
-            if st.form_submit_button("💾 Add Write-Off"):
-                insert_writeoff(
-                    {
-                        "name": wname.strip(),
-                        "category": wcat.strip(),
-                        "amount": float(wamt),
-                        "frequency": wfreq,
-                        "active": bool(wactive),
-                        "writeoff_date": wdate.isoformat(),
-                    },
-                    sb=sb,
-                )
-                st.success("Added write-off.")
-                st.rerun()
-
-    st.divider()
-    st.subheader("🧾 Tax Profile")
-    cur_state = str(tax_profile.get("state_code", "OH")).upper()
-    state_idx = US_STATES.index(cur_state) if cur_state in US_STATES else US_STATES.index("OH")
-    cur_override = tax_profile.get("state_rate_override")
-    use_override = cur_override is not None
-
-    enable_override = st.checkbox("Custom State Rate Override", value=bool(use_override), key="tax_override_toggle")
-
-    with st.form("tax_profile_form"):
-        t1, t2, t3 = st.columns(3)
-        state_code = t1.selectbox("State", US_STATES, index=state_idx)
-        city_rate = t2.number_input(
-            "City / Local Tax Rate",
-            min_value=0.0,
-            max_value=0.15,
-            step=0.001,
-            format="%.4f",
-            value=float(tax_profile.get("city_rate", 0.025)),
+    if writeoffs is not None and not writeoffs.empty:
+        st.dataframe(writeoffs, use_container_width=True, hide_index=True)
+        del_id = st.selectbox(
+            "Delete write-off by ID",
+            [None] + writeoffs["id"].tolist(),
+            key="del_wo_id",
         )
-        override_val = t3.number_input(
-            "Override State Rate",
-            min_value=0.0,
-            max_value=0.20,
-            step=0.001,
-            format="%.4f",
-            value=float(cur_override if cur_override is not None else 0.035),
-            disabled=not enable_override,
-        )
-
-        f_opts = ["Single", "Married Filing Jointly", "Head of Household"]
-        cur_filing = str(tax_profile.get("filing_status", "Married Filing Jointly"))
-        f_idx = f_opts.index(cur_filing) if cur_filing in f_opts else 1
-
-        t4, t5, t6, t7 = st.columns(4)
-        filing_status = t4.selectbox("Filing Status", f_opts, index=f_idx)
-        children_u17 = t5.number_input("Children Under 17", min_value=0, step=1, value=int(tax_profile.get("children_under_17", 0)))
-        other_deps = t6.number_input("Other Dependents", min_value=0, step=1, value=int(tax_profile.get("other_dependents", 0)))
-        other_inc = t7.number_input("Other Household Income ($)", min_value=0.0, step=100.0, value=float(tax_profile.get("other_household_income", 0.0)))
-
-        if st.form_submit_button("💾 Save Tax Profile"):
-            payload = {
-                "state_code": state_code,
-                "city_rate": float(city_rate),
-                "state_rate_override": float(override_val) if enable_override else None,
-                "filing_status": filing_status,
-                "children_under_17": int(children_u17),
-                "other_dependents": int(other_deps),
-                "other_household_income": float(other_inc),
-            }
-            _save_tax_profile(payload, sb=sb)
-            st.session_state["local_tax_profile_override"] = payload
-            st.success("Saved tax profile.")
+        if del_id is not None and st.button("🗑️ Delete Selected Write-Off"):
+            delete_writeoff(int(del_id), sb=sb)
+            st.success("Deleted write-off.")
             st.rerun()
 
 
@@ -236,188 +158,241 @@ def render_personal_settings_tab(
     categories_df: pd.DataFrame | None = None,
     sb=None,
 ) -> None:
-    """Budgeted items setup with Status filter, reactive Effective End, and rate-change notes."""
-    st.subheader("📅 Budgeted Bills & Recurring Items")
+    """Streamlined Category-Tree Budget Setup with Step-Change Price Updates."""
+    today = date.today()
+    st.subheader("🌳 Category Trees & Budget Setup")
+    st.caption(
+        "Create one **Main Category** tree (like Utilities, Groceries, or Entertainment), then add as many "
+        "branches/subcategories inside it as you want. Subcategories roll up automatically—nothing is double-counted."
+    )
 
+    # 1. Create a New Main Category Tree (or single-line flat budget)
+    with st.expander("➕ Create New Main Category Tree", expanded=False):
+        with st.form("new_tree_form", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            new_cat = c1.text_input("Main Category Name", placeholder="e.g. Utilities, Groceries, Entertainment")
+            new_sub = c2.text_input(
+                "First Subcategory / Branch (optional)",
+                value="General",
+                help="Leave as 'General' for a single flat pool, or name a specific branch like 'Electric'.",
+            )
+            c3, c4, c5 = st.columns(3)
+            new_amt = c3.number_input("Budget Amount ($)", min_value=0.0, step=1.0, value=0.0)
+            new_sched = c4.selectbox(
+                "Schedule",
+                ["monthly_due_day", "weekly", "specific_week", "per_period"],
+            )
+            new_due = c5.number_input("Due Day (1–31)", min_value=1, max_value=31, value=1)
+            c6, c7 = st.columns(2)
+            new_start = c6.date_input("Effective Start", value=date(today.year, today.month, 1))
+            has_end = c7.checkbox("Temporary / promo end date?", value=False)
+            new_end = st.date_input("Effective End", value=date(today.year, 12, 31)) if has_end else None
+
+            if st.form_submit_button("💾 Create Category Tree"):
+                cat_clean = new_cat.strip()
+                sub_clean = new_sub.strip() or "General"
+                if not cat_clean:
+                    st.error("Please enter a Main Category name.")
+                elif float(new_amt) <= 0:
+                    st.error("Please enter a budget amount greater than $0.00.")
+                else:
+                    try:
+                        get_or_create_category(cat_clean, sub_clean, sb=sb)
+                        _insert_budget_bill_safe(
+                            {
+                                "name": sub_clean,
+                                "category": cat_clean,
+                                "subcategory_name": sub_clean,
+                                "amount": float(new_amt),
+                                "schedule_type": new_sched,
+                                "due_day": int(new_due),
+                                "week_of_period": 1,
+                                "effective_start": new_start,
+                                "effective_end": new_end,
+                                "active": True,
+                            },
+                            sb=sb,
+                        )
+                        st.success(f"✅ Created {cat_clean} → {sub_clean} (${float(new_amt):,.2f})")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not create budget item: {exc}")
+
+    # 2. Render Existing Trees
     if budget_bills is None or budget_bills.empty:
-        st.info("No budgeted items yet.")
+        st.info("No budgeted items yet. Use **Create New Main Category Tree** above to start fresh.")
         return
 
-    today = date.today()
-    bills_df = budget_bills.copy()
-    bills_df["Status"] = bills_df.apply(lambda r: _bill_status(r, today), axis=1)
+    df = budget_bills.copy()
+    df["category"] = df.get("category", "Uncategorized").fillna("Uncategorized").astype(str).str.strip()
+    df["subcategory_name"] = df.get("subcategory_name", "General").fillna("General").astype(str).str.strip()
+    df["amount"] = pd.to_numeric(df.get("amount", 0.0), errors="coerce").fillna(0.0)
+    df["_status"] = df.apply(lambda r: _bill_status(r, today), axis=1)
 
-    show_history = st.checkbox(
-        "Show ended / scheduled / off rows (keeps table focused on current items by default)",
-        value=False,
-        key="show_bill_history",
-    )
-    visible_df = bills_df if show_history else bills_df[bills_df["Status"] == "Active"].copy()
-    if visible_df.empty:
-        visible_df = bills_df.copy()
+    tree_names = sorted(df["category"].unique().tolist())
 
-    show_cols = [
-        c
-        for c in [
-            "id",
-            "Status",
-            "name",
-            "category",
-            "subcategory_name",
-            "amount",
-            "schedule_type",
-            "due_day",
-            "effective_start",
-            "effective_end",
-            "active",
-        ]
-        if c in visible_df.columns
-    ]
-    st.dataframe(visible_df[show_cols], width="stretch", hide_index=True)
+    for cat_name in tree_names:
+        tree_df = df[df["category"] == cat_name].copy().sort_values(["subcategory_name", "effective_start"])
+        active_rows = tree_df[tree_df["_status"] == "Active"]
+        tree_total = round(float(active_rows["amount"].sum()), 2)
+        branch_count = int(active_rows["subcategory_name"].nunique())
 
-    bill_ids = bills_df["id"].tolist()
-    sel_bill_id = st.selectbox("Select Budgeted Item ID", bill_ids, key="sel_bill_id")
-    brow = bills_df[bills_df["id"] == sel_bill_id].iloc[0]
+        with st.expander(
+            f"🌳 {cat_name}  —  Active Total: ${tree_total:,.2f}  ({branch_count} branch{'es' if branch_count != 1 else ''})",
+            expanded=False,
+        ):
+            if branch_count <= 1:
+                st.caption(
+                    f"**{cat_name}** — **${tree_total:,.2f} target.** Everything logged under {cat_name} "
+                    f"counts directly against this total."
+                )
+            else:
+                st.caption(
+                    f"**{cat_name}** — **${tree_total:,.2f} (auto-summed).** Your active branches roll up into "
+                    f"this total automatically—nothing is double-counted."
+                )
 
-    with st.expander("🔄 Change Amount Going Forward (Keeps Past Months Unchanged)", expanded=False):
-        with st.form(f"fwd_amount_form_{sel_bill_id}"):
-            f1, f2 = st.columns(2)
-            new_fwd_amt = f1.number_input(
+            show_cols = [
+                "id",
+                "subcategory_name",
+                "amount",
+                "schedule_type",
+                "due_day",
+                "effective_start",
+                "effective_end",
+                "_status",
+            ]
+            avail = [c for c in show_cols if c in tree_df.columns]
+            st.dataframe(
+                tree_df[avail].rename(columns={"_status": "status", "subcategory_name": "branch"}),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            # Inline Add Branch to this Tree
+            st.markdown(f"**➕ Add Branch / Subcategory to `{cat_name}`**")
+            with st.form(f"add_branch_{cat_name}", clear_on_submit=True):
+                b1, b2, b3, b4 = st.columns(4)
+                b_sub = b1.text_input("Branch Name", placeholder="e.g. Electric, Produce, Bars")
+                b_amt = b2.number_input("Amount ($)", min_value=0.0, step=1.0, value=0.0)
+                b_sched = b3.selectbox(
+                    "Schedule",
+                    ["monthly_due_day", "weekly", "specific_week", "per_period"],
+                    key=f"bsched_{cat_name}",
+                )
+                b_due = b4.number_input("Due Day", min_value=1, max_value=31, value=1, key=f"bdue_{cat_name}")
+                b5, b6 = st.columns(2)
+                b_start = b5.date_input("Effective Start", value=date(today.year, today.month, 1), key=f"bstart_{cat_name}")
+                b_has_end = b6.checkbox("Has end date?", value=False, key=f"bhase_{cat_name}")
+                b_end = st.date_input("Effective End", value=date(today.year, 12, 31), key=f"bend_{cat_name}") if b_has_end else None
+
+                if st.form_submit_button(f"Add Branch to {cat_name}"):
+                    sub_clean = b_sub.strip()
+                    if not sub_clean or float(b_amt) <= 0:
+                        st.error("Enter a branch name and amount greater than $0.00.")
+                    else:
+                        try:
+                            get_or_create_category(cat_name, sub_clean, sb=sb)
+                            _insert_budget_bill_safe(
+                                {
+                                    "name": sub_clean,
+                                    "category": cat_name,
+                                    "subcategory_name": sub_clean,
+                                    "amount": float(b_amt),
+                                    "schedule_type": b_sched,
+                                    "due_day": int(b_due),
+                                    "week_of_period": 1,
+                                    "effective_start": b_start,
+                                    "effective_end": b_end,
+                                    "active": True,
+                                },
+                                sb=sb,
+                            )
+                            st.success(f"✅ Added {cat_name} → {sub_clean} (${float(b_amt):,.2f})")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not add branch: {exc}")
+
+            # Step-Change Price Adjustment (preserves history!)
+            st.markdown(f"**🔄 Step-Change a Bill Price in `{cat_name}` (History-Safe)**")
+            st.caption(
+                "Closes the old row with an `effective_end` date and starts a new row at the new price "
+                "so past months stay locked at their original amount."
+            )
+            bill_options = {
+                int(r["id"]): f"ID {int(r['id'])}: {r['subcategory_name']} — ${float(r['amount']):,.2f} ({r['_status']})"
+                for _, r in tree_df.iterrows()
+            }
+            sel_id = st.selectbox(
+                "Select branch row to adjust",
+                list(bill_options.keys()),
+                format_func=lambda i: bill_options[i],
+                key=f"step_sel_{cat_name}",
+            )
+            sel_row = tree_df[tree_df["id"] == sel_id].iloc[0]
+
+            s1, s2, s3 = st.columns(3)
+            new_price = s1.number_input(
                 "New Amount ($)",
                 min_value=0.0,
-                step=0.01,
-                value=float(brow.get("amount", 0.0)),
+                value=float(sel_row["amount"]),
+                step=1.0,
+                key=f"step_amt_{cat_name}_{sel_id}",
             )
-            fwd_start_date = f2.date_input("Effective Start Date (for new amount)", value=today)
-            series_note = st.text_input(
-                "Rate-change note (optional)",
-                value=f"Rate change from ${float(brow.get('amount', 0.0)):.2f}",
+            new_eff_start = s2.date_input(
+                "New Price Starts On",
+                value=date(today.year, today.month, 1),
+                key=f"step_start_{cat_name}_{sel_id}",
+            )
+            use_step_end = s3.checkbox("Temporary / promo end date?", value=False, key=f"step_he_{cat_name}_{sel_id}")
+            new_eff_end = (
+                st.date_input(
+                    "New Price Ends On",
+                    value=new_eff_start + timedelta(days=150),
+                    key=f"step_end_{cat_name}_{sel_id}",
+                )
+                if use_step_end
+                else None
             )
 
-            if st.form_submit_button("💾 Apply Forward Amount Change"):
-                prev_end = fwd_start_date - timedelta(days=1)
-                prev_start = _safe_date(brow.get("effective_start"), None)
-                if prev_start is not None and prev_end < prev_start:
-                    st.error("New start date must be on or after the current item's start date.")
-                else:
-                    _save_budget_bill(int(sel_bill_id), {"effective_end": prev_end.isoformat()}, sb=sb)
-                    _insert_budget_bill_safe(
+            col_btn1, col_btn2 = st.columns(2)
+            if col_btn1.button("🔄 Apply Step-Change (Keep History)", key=f"apply_step_{cat_name}_{sel_id}"):
+                close_date = new_eff_start - timedelta(days=1)
+                try:
+                    _save_budget_bill(
+                        int(sel_id),
                         {
-                            "name": str(brow.get("name", "")).strip(),
-                            "category": str(brow.get("category", "")).strip(),
-                            "subcategory_name": str(brow.get("subcategory_name", "")).strip(),
-                            "amount": float(new_fwd_amt),
-                            "schedule_type": str(brow.get("schedule_type", "monthly_due_day")),
-                            "due_day": int(brow.get("due_day", 1) or 1),
-                            "active": True,
-                            "effective_start": fwd_start_date.isoformat(),
-                            "effective_end": None,
-                            "notes": series_note.strip(),
+                            "effective_end": close_date,
                         },
                         sb=sb,
                     )
-                    st.success(f"Closed prior row on {prev_end} and started ${float(new_fwd_amt):.2f} on {fwd_start_date}.")
+                    _insert_budget_bill_safe(
+                        {
+                            "name": str(sel_row["subcategory_name"]),
+                            "category": cat_name,
+                            "subcategory_name": str(sel_row["subcategory_name"]),
+                            "amount": float(new_price),
+                            "schedule_type": str(sel_row.get("schedule_type", "monthly_due_day")),
+                            "due_day": int(sel_row.get("due_day", 1) or 1),
+                            "week_of_period": int(sel_row.get("week_of_period", 1) or 1),
+                            "effective_start": new_eff_start,
+                            "effective_end": new_eff_end,
+                            "active": True,
+                        },
+                        sb=sb,
+                    )
+                    st.success(
+                        f"✅ Closed ID {sel_id} on {close_date.isoformat()} and started "
+                        f"${float(new_price):,.2f} on {new_eff_start.isoformat()}."
+                    )
                     st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not apply step-change: {exc}")
 
-    with st.expander("✏️ Edit Row or Delete Item", expanded=True):
-        cur_eff_s = _safe_date(brow.get("effective_start"), today) or today
-        raw_end = brow.get("effective_end")
-        has_end = _safe_date(raw_end, None) is not None
-        cur_eff_e = _safe_date(raw_end, cur_eff_s) or cur_eff_s
-
-        ongoing_key = f"bill_ongoing_{sel_bill_id}"
-        end_key = f"bill_eff_end_{sel_bill_id}"
-        if ongoing_key not in st.session_state:
-            st.session_state[ongoing_key] = not has_end
-        if end_key not in st.session_state:
-            st.session_state[end_key] = cur_eff_e
-
-        d1, d2, d3 = st.columns([1.2, 1.2, 1.6])
-        b_eff_start = d1.date_input("Effective Start", value=cur_eff_s, key=f"bill_eff_start_{sel_bill_id}")
-        is_ongoing = d2.checkbox("Ongoing (No End Date)", key=ongoing_key)
-        b_eff_end = d3.date_input("Effective End", key=end_key, disabled=is_ongoing)
-
-        with st.form(f"edit_bill_form_{sel_bill_id}"):
-            c1, c2 = st.columns(2)
-            b_name = c1.text_input("Item Name", value=str(brow.get("name", "")))
-            b_amt = c2.number_input("Amount ($)", min_value=0.0, step=0.01, value=float(brow.get("amount", 0.0)))
-
-            c3, c4 = st.columns(2)
-            b_cat = c3.text_input("Main Category", value=str(brow.get("category", "")))
-            b_sub = c4.text_input("Subcategory", value=str(brow.get("subcategory_name", "")))
-
-            sched_opts = ["monthly_due_day", "weekly"]
-            cur_sched = str(brow.get("schedule_type", "monthly_due_day")).lower()
-            s_idx = sched_opts.index(cur_sched) if cur_sched in sched_opts else 0
-
-            c5, c6, c7 = st.columns([1.4, 1, 1])
-            b_sched = c5.selectbox("Schedule Type", sched_opts, index=s_idx)
-            b_due = c6.number_input(
-                "Calendar Day (1-31)",
-                min_value=1,
-                max_value=31,
-                step=1,
-                value=int(brow.get("due_day", 1) or 1),
-            )
-            b_active = c7.checkbox("Active", value=bool(brow.get("active", True)))
-
-            save_col, del_col = st.columns(2)
-            if save_col.form_submit_button("💾 Save item changes"):
-                if not is_ongoing and b_eff_end < b_eff_start:
-                    st.error("Effective End must be on or after Effective Start.")
-                else:
-                    payload = {
-                        "name": b_name.strip(),
-                        "category": b_cat.strip(),
-                        "subcategory_name": b_sub.strip(),
-                        "amount": float(b_amt),
-                        "schedule_type": b_sched,
-                        "due_day": int(b_due),
-                        "active": bool(b_active),
-                        "effective_start": b_eff_start.isoformat(),
-                        "effective_end": None if is_ongoing else b_eff_end.isoformat(),
-                    }
-                    _save_budget_bill(int(sel_bill_id), payload, sb=sb)
-                    st.session_state.pop(ongoing_key, None)
-                    st.session_state.pop(end_key, None)
-                    st.success("Saved budgeted item.")
+            if col_btn2.button("🗑️ Delete Selected Row", key=f"del_bill_{cat_name}_{sel_id}"):
+                try:
+                    _delete_budget_bill(int(sel_id), sb=sb)
+                    st.success(f"Deleted row ID {sel_id}.")
                     st.rerun()
-
-            if del_col.form_submit_button("🗑️ Delete item"):
-                _delete_budget_bill(int(sel_bill_id), sb=sb)
-                st.session_state.pop(ongoing_key, None)
-                st.session_state.pop(end_key, None)
-                st.success("Deleted budgeted item.")
-                st.rerun()
-
-    st.divider()
-    st.subheader("➕ Add Budgeted Item")
-    with st.form("add_budget_bill_form", clear_on_submit=True):
-        a1, a2, a3 = st.columns(3)
-        n_name = a1.text_input("Item Name")
-        n_cat = a2.text_input("Main Category")
-        n_sub = a3.text_input("Subcategory")
-
-        a4, a5, a6, a7 = st.columns([1.2, 1.3, 1, 1])
-        n_amt = a4.number_input("Amount ($)", min_value=0.0, step=0.01)
-        n_sched = a5.selectbox("Schedule Type", ["monthly_due_day", "weekly"])
-        n_due = a6.number_input("Calendar Day (1-31)", min_value=1, max_value=31, step=1, value=1)
-        n_start = a7.date_input("Effective Start", value=today)
-
-        if st.form_submit_button("💾 Add Item"):
-            _insert_budget_bill_safe(
-                {
-                    "name": n_name.strip(),
-                    "category": n_cat.strip(),
-                    "subcategory_name": n_sub.strip(),
-                    "amount": float(n_amt),
-                    "schedule_type": n_sched,
-                    "due_day": int(n_due),
-                    "active": True,
-                    "effective_start": n_start.isoformat(),
-                    "effective_end": None,
-                },
-                sb=sb,
-            )
-            st.success("Added budgeted item.")
-            st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not delete row: {exc}")
