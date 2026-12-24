@@ -41,6 +41,72 @@ def _parse_date(val) -> date | None:
     return None
 
 
+def _months_touched_by_week(wk_start: date) -> list[tuple[int, int]]:
+    wk_end = wk_start + timedelta(days=6)
+    months: list[tuple[int, int]] = []
+    cur = wk_start
+    while cur <= wk_end:
+        ym = (cur.year, cur.month)
+        if ym not in months:
+            months.append(ym)
+        cur += timedelta(days=1)
+    return months
+
+
+def category_budget_map_for_week(
+    budget_bills: pd.DataFrame,
+    wk_start: date,
+    wk_idx: int = 1,
+    weeks_in_period: int = 4,
+) -> dict[tuple[str, str], float]:
+    """Return {(category, subcategory): amount} for ALL bills due inside [wk_start, wk_start + 6]."""
+    out: dict[tuple[str, str], float] = {}
+    if budget_bills is None or budget_bills.empty:
+        return out
+
+    active = budget_bills[budget_bills["active"] == True].copy()
+    if active.empty:
+        return out
+
+    wk_end = wk_start + timedelta(days=6)
+    touched_months = _months_touched_by_week(wk_start)
+
+    for _, row in active.iterrows():
+        cat = str(row.get("category", "Uncategorized") or "Uncategorized").strip()
+        sub = str(row.get("subcategory_name", row.get("name", "General")) or "General").strip()
+        amt = float(row["amount"])
+        sched = str(row.get("schedule_type", "weekly")).strip().lower()
+        eff_start = _parse_date(row.get("effective_start"))
+        eff_end = _parse_date(row.get("effective_end"))
+
+        applies = 0.0
+        if sched == "monthly_due_day":
+            due_day = int(row.get("due_day", 1) or 1)
+            for y_m, m_m in touched_months:
+                actual_due = resolved_due_date_in_month(y_m, m_m, due_day)
+                if wk_start <= actual_due <= wk_end:
+                    if (eff_start is None or actual_due >= eff_start) and (
+                        eff_end is None or actual_due <= eff_end
+                    ):
+                        applies += amt
+        else:
+            if (eff_start is None or wk_end >= eff_start) and (eff_end is None or wk_start <= eff_end):
+                if sched == "weekly":
+                    applies = amt
+                elif sched == "specific_week":
+                    if int(row.get("week_of_period", 1)) == wk_idx:
+                        applies = amt
+                elif sched == "per_period":
+                    applies = amt / max(int(weeks_in_period), 1)
+                else:
+                    applies = amt
+
+        if applies > 0:
+            key = (cat, sub)
+            out[key] = round(out.get(key, 0.0) + applies, 2)
+    return out
+
+
 def compute_weekly_necessities_target(
     budget_bills: pd.DataFrame,
     week_index_in_period: int = 1,
@@ -49,57 +115,22 @@ def compute_weekly_necessities_target(
     year: int | None = None,
     month: int | None = None,
 ) -> float:
-    """Calculate total budgeted target for a specific Monday-Sunday week."""
-    if budget_bills is None or budget_bills.empty:
-        return 0.0
-
-    active = budget_bills[budget_bills["active"] == True].copy()
-    if active.empty:
-        return 0.0
-
+    """Calculate total budgeted target for a specific Monday-Sunday week (cross-month safe)."""
     wk_start = _parse_date(week_start)
     if wk_start is None and year is not None and month is not None:
         first_day = date(year, month, 1)
         while first_day.weekday() != 0:
             first_day += timedelta(days=1)
         wk_start = first_day + timedelta(days=7 * (week_index_in_period - 1))
-
-    wk_end = (wk_start + timedelta(days=6)) if wk_start is not None else None
-
-    total = 0.0
-    for _, row in active.iterrows():
-        amt = float(row["amount"])
-        sched = str(row.get("schedule_type", "weekly")).strip().lower()
-        eff_start = _parse_date(row.get("effective_start"))
-        eff_end = _parse_date(row.get("effective_end"))
-
-        if sched == "monthly_due_day" and year is not None and month is not None and wk_start is not None:
-            due_day = int(row.get("due_day", 1) or 1)
-            actual_due = resolved_due_date_in_month(year, month, due_day)
-            if eff_start is not None and actual_due < eff_start:
-                continue
-            if eff_end is not None and actual_due > eff_end:
-                continue
-            if monday_of_week(actual_due) == wk_start:
-                total += amt
-        else:
-            if wk_start is not None and wk_end is not None:
-                if eff_start is not None and wk_end < eff_start:
-                    continue
-                if eff_end is not None and wk_start > eff_end:
-                    continue
-
-            if sched == "weekly":
-                total += amt
-            elif sched == "specific_week":
-                if int(row.get("week_of_period", 1)) == week_index_in_period:
-                    total += amt
-            elif sched == "per_period":
-                total += amt / max(int(weeks_in_period), 1)
-            else:
-                total += amt
-
-    return round(total, 2)
+    if wk_start is None:
+        return 0.0
+    bmap = category_budget_map_for_week(
+        budget_bills=budget_bills,
+        wk_start=wk_start,
+        wk_idx=week_index_in_period,
+        weeks_in_period=weeks_in_period,
+    )
+    return round(sum(bmap.values()), 2)
 
 
 def evaluate_weekly_necessities(
@@ -113,7 +144,7 @@ def evaluate_weekly_necessities(
     year: int | None = None,
     month: int | None = None,
 ) -> dict:
-    """Evaluate weekly budget target vs. actual logged expenses."""
+    """Evaluate weekly budget target vs. actual logged expenses & income."""
     target = compute_weekly_necessities_target(
         budget_bills=budget_bills,
         week_index_in_period=week_index_in_period,
@@ -123,12 +154,14 @@ def evaluate_weekly_necessities(
         month=month,
     )
     budget_variance = round(target - actual_personal_expenses, 2)
+    remaining_to_earn = round(max(0.0, target - actual_gross_income), 2)
     net_cash_after_outflow = round(actual_gross_income - actual_tax_set_aside - actual_personal_expenses, 2)
     return {
         "necessities_target": target,
         "actual_spent": round(actual_personal_expenses, 2),
         "budget_variance": budget_variance,
         "actual_gross": round(actual_gross_income, 2),
+        "remaining_to_earn": remaining_to_earn,
         "actual_tax": round(actual_tax_set_aside, 2),
         "net_cash_after_outflow": net_cash_after_outflow,
         "shortfall": round(max(0.0, actual_personal_expenses - target), 2),
@@ -150,4 +183,5 @@ def summarize_period_budget(weekly_reports: list[dict]) -> dict:
         "total_gross": round(tot_gross, 2),
         "total_tax": round(tot_tax, 2),
         "total_net_cash": round(tot_net, 2),
+        "remaining_to_earn": round(max(0.0, tot_target - tot_gross), 2),
     }
