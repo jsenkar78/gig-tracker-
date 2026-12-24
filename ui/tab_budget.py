@@ -1,5 +1,5 @@
-from calendar import monthrange
-from datetime import date, timedelta
+from datetime import timedelta
+from datetime import date
 import pandas as pd
 import streamlit as st
 
@@ -10,19 +10,12 @@ from core.budget_engine import (
 )
 from core.periods import (
     format_period_label,
-    get_monday_of_week,
     get_period_key,
     list_period_weeks,
 )
-from core.tax_engine import calculate_tax_waterfall
 from data.supabase_repo import (
-    delete_account_inflow,
-    delete_personal_expense,
-    delete_reserve_entry,
     get_or_create_category,
-    update_account_inflow,
     update_personal_expense,
-    update_reserve_entry,
 )
 from ui.pacing_card import render_pacing_panel
 
@@ -81,10 +74,7 @@ def _build_comparison_df(
         p_budget = parent_totals.get(cat, 0.0)
 
         if b_amt == 0 and a_amt > 0:
-            if p_budget > 0:
-                status = "🔗 Included in Main"
-            else:
-                status = "⚪ Unbudgeted"
+            status = "🔗 Included in Main" if p_budget > 0 else "⚪ Unbudgeted"
         elif var >= 0:
             status = "✅ Under / On"
         else:
@@ -138,9 +128,8 @@ def render_budget_tab(
     reserve_ledger: pd.DataFrame | None = None,
     sb=None,
 ) -> None:
-    """Monday-anchored Period Budget, Category-Tree Roll-Ups, Weekly Breakdowns & Inline Editing."""
+    """Monday-anchored Period Budget with expandable Category Trees & expandable Weeks."""
     exp_df = personal_expenses if personal_expenses is not None else pd.DataFrame()
-    inf_df = account_inflows if account_inflows is not None else pd.DataFrame()
     res_df = reserve_ledger if reserve_ledger is not None else pd.DataFrame()
 
     today = date.today()
@@ -165,7 +154,6 @@ def render_budget_tab(
         f"{p_start.strftime('%b %d, %Y')} through {p_end.strftime('%b %d, %Y')} ({total_weeks} Mon–Sun weeks)"
     )
 
-    # Filter entries & expenses for this Monday-anchored period
     biz_df = entries.copy() if entries is not None and not entries.empty else pd.DataFrame()
     if not biz_df.empty:
         if "entry_type" in biz_df.columns:
@@ -190,11 +178,9 @@ def render_budget_tab(
     else:
         period_exp = pd.DataFrame()
 
-    # Weekly budget evaluations & combined period budget map
     period_budget_map: dict[tuple[str, str], float] = {}
     weekly_budget_maps: dict[date, dict[tuple[str, str], float]] = {}
     weekly_reports: list[dict] = []
-    week_labels: list[str] = []
 
     for wk_idx, wk_start in enumerate(period_weeks, start=1):
         wk_end = wk_start + timedelta(days=6)
@@ -223,16 +209,13 @@ def render_budget_tab(
             actual_personal_expenses=wk_spent,
             week_start=wk_start,
         )
-        wk_label = f"Wk {wk_idx} ({wk_start.strftime('%b %d')}–{wk_end.strftime('%b %d')})"
         ev["week_start"] = wk_start
         ev["week_end"] = wk_end
-        ev["week_label"] = wk_label
+        ev["week_label"] = f"Wk {wk_idx} ({wk_start.strftime('%b %d')}–{wk_end.strftime('%b %d')})"
         weekly_reports.append(ev)
-        week_labels.append(wk_label)
 
     p_sum = summarize_period_budget(weekly_reports)
 
-    # Top-line metrics
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Period Budgeted", f"${p_sum['total_necessities']:,.2f}")
     m2.metric("Actual Spent", f"${p_sum['total_actual_spent']:,.2f}")
@@ -243,7 +226,7 @@ def render_budget_tab(
     )
     m4.metric("Gross Gig Income", f"${p_sum['total_gross']:,.2f}")
 
-    # Optional Pacing Panel
+    # Pacing panel (matches existing pacing_card signature)
     try:
         render_pacing_panel(
             period_reports=weekly_reports,
@@ -251,34 +234,20 @@ def render_budget_tab(
             period_start=p_start,
             period_end=p_end,
         )
-    except Exception:
-        pass
+    except TypeError:
+        try:
+            render_pacing_panel(weekly_reports, p_sum)
+        except Exception as exc:
+            st.caption(f"Pacing panel unavailable: {exc}")
 
     st.divider()
-    st.subheader("🌳 Category Trees — Period Totals & Branch Drill-Down")
-    st.caption(
-        "Each Main Category rolls up all of its branches automatically so nothing is double-counted "
-        "and parent totals never read $0.00 when spending is logged in subcategories."
-    )
+    st.subheader("🌳 Category Budgets (Tap to Expand)")
 
     period_comp = _build_comparison_df(period_budget_map, period_exp)
     if period_comp.empty:
         st.info("No budgeted items or expenses logged for this period yet.")
     else:
         parent_rollup = _build_parent_rollup_df(period_comp)
-        st.dataframe(
-            parent_rollup.style.format(
-                {
-                    "Budgeted": "${:,.2f}",
-                    "Actual Spent": "${:,.2f}",
-                    "Variance": "${:+,.2f}",
-                }
-            ),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        st.markdown("#### Drill-Down by Category Tree")
         for _, prow in parent_rollup.iterrows():
             cat_name = str(prow["Main Category"])
             cat_budget = float(prow["Budgeted"])
@@ -289,26 +258,16 @@ def render_budget_tab(
             ].copy()
 
             header = (
-                f"▸ {cat_name}  |  Budget: ${cat_budget:,.2f}  •  "
-                f"Spent: ${cat_spent:,.2f}  •  Remaining: ${cat_var:+,.2f}"
+                f"{cat_name}  |  Budget: ${cat_budget:,.2f}  •  "
+                f"Spent: ${cat_spent:,.2f}  •  Var: ${cat_var:+,.2f}"
             )
             with st.expander(header, expanded=False):
-                budgeted_branches = int((sub_view["Budgeted"] > 0).sum())
-                if len(sub_view) == 1:
-                    st.caption(
-                        f"**{cat_name}** — single-line budget (${cat_budget:,.2f}). "
-                        f"Everything logged under {cat_name} counts directly against this total."
-                    )
-                elif budgeted_branches > 1:
-                    st.caption(
-                        f"**{cat_name}** — **${cat_budget:,.2f}** auto-summed from your active branches below. "
-                        f"Nothing is double-counted."
-                    )
+                if len(sub_view) <= 1:
+                    st.caption("Single-line budget — rolls directly into the main total.")
+                elif int((sub_view["Budgeted"] > 0).sum()) > 1:
+                    st.caption("Auto-summed from active branches below (no double-counting).")
                 else:
-                    st.caption(
-                        f"**{cat_name}** — **${cat_budget:,.2f}** shared pool. "
-                        f"Your subcategories roll up into this total—nothing is double-counted."
-                    )
+                    st.caption("Shared pool — branches roll up into this total (no double-counting).")
 
                 st.dataframe(
                     sub_view.style.format(
@@ -323,105 +282,40 @@ def render_budget_tab(
                 )
 
     st.divider()
-    st.subheader("📅 Week-by-Week Summary & Category Breakdown")
-    wk_df = pd.DataFrame(
-        [
-            {
-                "Week": r["week_label"],
-                "Budgeted": r["necessities_target"],
-                "Actual Spent": r["actual_spent"],
-                "Variance": r["budget_variance"],
-                "Gross Income": r["actual_gross"],
-            }
-            for r in weekly_reports
-        ]
-    )
-    st.dataframe(
-        wk_df.style.format(
-            {
-                "Budgeted": "${:,.2f}",
-                "Actual Spent": "${:,.2f}",
-                "Variance": "${:+,.2f}",
-                "Gross Income": "${:,.2f}",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
-    )
+    st.subheader("📅 Week-by-Week Breakdown (Tap to Expand)")
 
-    # Weekly Category / Branch Breakdown Selector
-    selected_wk_label = st.selectbox(
-        "Inspect weekly budget & spending breakdown",
-        week_labels,
-        index=0,
-        key="weekly_breakdown_select",
-    )
-    sel_report = next((r for r in weekly_reports if r["week_label"] == selected_wk_label), weekly_reports[0])
-    sel_wk_start = sel_report["week_start"]
-    sel_wk_end = sel_report["week_end"]
-    sel_bmap = weekly_budget_maps.get(sel_wk_start, {})
-    sel_exp = (
-        period_exp[(period_exp["expense_date"] >= sel_wk_start) & (period_exp["expense_date"] <= sel_wk_end)].copy()
-        if not period_exp.empty
-        else pd.DataFrame()
-    )
-    sel_comp = _build_comparison_df(sel_bmap, sel_exp)
-    if sel_comp.empty:
-        st.info(f"No budgeted items or expenses for {selected_wk_label}.")
-    else:
-        sel_rollup = _build_parent_rollup_df(sel_comp)
-        st.markdown(f"**{selected_wk_label} — Main Category Breakdown**")
-        st.dataframe(
-            sel_rollup.style.format(
-                {
-                    "Budgeted": "${:,.2f}",
-                    "Actual Spent": "${:,.2f}",
-                    "Variance": "${:+,.2f}",
-                }
-            ),
-            use_container_width=True,
-            hide_index=True,
+    for r in weekly_reports:
+        wk_start = r["week_start"]
+        wk_end = r["week_end"]
+        wk_header = (
+            f"{r['week_label']}  |  Budget: ${r['necessities_target']:,.2f}  •  "
+            f"Spent: ${r['actual_spent']:,.2f}  •  Var: ${r['budget_variance']:+,.2f}  •  "
+            f"Gross: ${r['actual_gross']:,.2f}"
         )
-        with st.expander(f"▸ {selected_wk_label} — Subcategory / Branch Breakdown", expanded=False):
-            st.dataframe(
-                sel_comp[["Main Category", "Subcategory", "Budgeted", "Actual Spent", "Variance", "Status"]].style.format(
-                    {
-                        "Budgeted": "${:,.2f}",
-                        "Actual Spent": "${:,.2f}",
-                        "Variance": "${:+,.2f}",
-                    }
-                ),
-                use_container_width=True,
-                hide_index=True,
+        with st.expander(wk_header, expanded=False):
+            wk_bmap = weekly_budget_maps.get(wk_start, {})
+            wk_exp = (
+                period_exp[(period_exp["expense_date"] >= wk_start) & (period_exp["expense_date"] <= wk_end)].copy()
+                if not period_exp.empty
+                else pd.DataFrame()
             )
-
-    # Actual Spend by Category across Weeks (Matrix)
-    if not period_exp.empty:
-        mat_src = period_exp.copy()
-        mat_src["Week"] = mat_src["expense_date"].apply(
-            lambda d: next(
-                (r["week_label"] for r in weekly_reports if r["week_start"] <= d <= r["week_end"]),
-                "Other",
-            )
-        )
-        pivot_spent = mat_src.pivot_table(
-            index="category_name",
-            columns="Week",
-            values="amount",
-            aggfunc="sum",
-            fill_value=0.0,
-        )
-        ordered_cols = [lbl for lbl in week_labels if lbl in pivot_spent.columns]
-        if ordered_cols:
-            pivot_spent = pivot_spent[ordered_cols]
-            pivot_spent["Period Total"] = pivot_spent.sum(axis=1).round(2)
-            with st.expander("📊 Actual Spending Matrix (Category × Week)", expanded=False):
+            wk_comp = _build_comparison_df(wk_bmap, wk_exp)
+            if wk_comp.empty:
+                st.caption("No budgeted items or expenses in this week.")
+            else:
+                wk_rollup = _build_parent_rollup_df(wk_comp)
                 st.dataframe(
-                    pivot_spent.style.format("${:,.2f}"),
+                    wk_rollup.style.format(
+                        {
+                            "Budgeted": "${:,.2f}",
+                            "Actual Spent": "${:,.2f}",
+                            "Variance": "${:+,.2f}",
+                        }
+                    ),
                     use_container_width=True,
+                    hide_index=True,
                 )
 
-    # Inline Expense Editor
     if not period_exp.empty:
         with st.expander("✏️ Edit / Delete Logged Expenses in This Period", expanded=False):
             cat_opts = sorted(
@@ -490,7 +384,6 @@ def render_budget_tab(
                 st.success(f"Updated {updated_cnt} expense row(s).")
                 st.rerun()
 
-    # Reserve balances summary
     if not res_df.empty:
         st.divider()
         r1, r2 = st.columns(2)
