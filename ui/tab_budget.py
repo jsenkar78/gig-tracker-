@@ -69,7 +69,6 @@ def _build_comparison_df(
             actual_map[key] = round(float(r["amount"]), 2)
 
     all_keys = sorted(set(norm_budget.keys()) | set(actual_map.keys()))
-    # Identify which parent categories have a budget on the parent/general line vs. individual branches
     parent_totals: dict[str, float] = {}
     for (cat, _sub), amt in norm_budget.items():
         parent_totals[cat] = round(parent_totals.get(cat, 0.0) + amt, 2)
@@ -139,7 +138,7 @@ def render_budget_tab(
     reserve_ledger: pd.DataFrame | None = None,
     sb=None,
 ) -> None:
-    """Monday-anchored Period Budget, Category-Tree Roll-Ups, Drill-Downs & Inline Editing."""
+    """Monday-anchored Period Budget, Category-Tree Roll-Ups, Weekly Breakdowns & Inline Editing."""
     exp_df = personal_expenses if personal_expenses is not None else pd.DataFrame()
     inf_df = account_inflows if account_inflows is not None else pd.DataFrame()
     res_df = reserve_ledger if reserve_ledger is not None else pd.DataFrame()
@@ -181,6 +180,12 @@ def render_budget_tab(
         exp_work = exp_df.copy()
         exp_work["expense_date"] = pd.to_datetime(exp_work["expense_date"], errors="coerce").dt.date
         exp_work["amount"] = pd.to_numeric(exp_work.get("amount", 0.0), errors="coerce").fillna(0.0)
+        exp_work["category_name"] = exp_work.get("category_name", "Uncategorized").apply(
+            lambda x: _norm_label(x, "Uncategorized")
+        )
+        exp_work["subcategory_name"] = exp_work.get("subcategory_name", "General").apply(
+            lambda x: _norm_label(x, "General")
+        )
         period_exp = exp_work[(exp_work["expense_date"] >= p_start) & (exp_work["expense_date"] <= p_end)].copy()
     else:
         period_exp = pd.DataFrame()
@@ -189,6 +194,7 @@ def render_budget_tab(
     period_budget_map: dict[tuple[str, str], float] = {}
     weekly_budget_maps: dict[date, dict[tuple[str, str], float]] = {}
     weekly_reports: list[dict] = []
+    week_labels: list[str] = []
 
     for wk_idx, wk_start in enumerate(period_weeks, start=1):
         wk_end = wk_start + timedelta(days=6)
@@ -217,9 +223,12 @@ def render_budget_tab(
             actual_personal_expenses=wk_spent,
             week_start=wk_start,
         )
+        wk_label = f"Wk {wk_idx} ({wk_start.strftime('%b %d')}–{wk_end.strftime('%b %d')})"
         ev["week_start"] = wk_start
-        ev["week_label"] = f"Wk {wk_idx} ({wk_start.strftime('%b %d')}–{wk_end.strftime('%b %d')})"
+        ev["week_end"] = wk_end
+        ev["week_label"] = wk_label
         weekly_reports.append(ev)
+        week_labels.append(wk_label)
 
     p_sum = summarize_period_budget(weekly_reports)
 
@@ -314,7 +323,7 @@ def render_budget_tab(
                 )
 
     st.divider()
-    st.subheader("📅 Week-by-Week Summary")
+    st.subheader("📅 Week-by-Week Summary & Category Breakdown")
     wk_df = pd.DataFrame(
         [
             {
@@ -339,6 +348,78 @@ def render_budget_tab(
         use_container_width=True,
         hide_index=True,
     )
+
+    # Weekly Category / Branch Breakdown Selector
+    selected_wk_label = st.selectbox(
+        "Inspect weekly budget & spending breakdown",
+        week_labels,
+        index=0,
+        key="weekly_breakdown_select",
+    )
+    sel_report = next((r for r in weekly_reports if r["week_label"] == selected_wk_label), weekly_reports[0])
+    sel_wk_start = sel_report["week_start"]
+    sel_wk_end = sel_report["week_end"]
+    sel_bmap = weekly_budget_maps.get(sel_wk_start, {})
+    sel_exp = (
+        period_exp[(period_exp["expense_date"] >= sel_wk_start) & (period_exp["expense_date"] <= sel_wk_end)].copy()
+        if not period_exp.empty
+        else pd.DataFrame()
+    )
+    sel_comp = _build_comparison_df(sel_bmap, sel_exp)
+    if sel_comp.empty:
+        st.info(f"No budgeted items or expenses for {selected_wk_label}.")
+    else:
+        sel_rollup = _build_parent_rollup_df(sel_comp)
+        st.markdown(f"**{selected_wk_label} — Main Category Breakdown**")
+        st.dataframe(
+            sel_rollup.style.format(
+                {
+                    "Budgeted": "${:,.2f}",
+                    "Actual Spent": "${:,.2f}",
+                    "Variance": "${:+,.2f}",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+        with st.expander(f"▸ {selected_wk_label} — Subcategory / Branch Breakdown", expanded=False):
+            st.dataframe(
+                sel_comp[["Main Category", "Subcategory", "Budgeted", "Actual Spent", "Variance", "Status"]].style.format(
+                    {
+                        "Budgeted": "${:,.2f}",
+                        "Actual Spent": "${:,.2f}",
+                        "Variance": "${:+,.2f}",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    # Actual Spend by Category across Weeks (Matrix)
+    if not period_exp.empty:
+        mat_src = period_exp.copy()
+        mat_src["Week"] = mat_src["expense_date"].apply(
+            lambda d: next(
+                (r["week_label"] for r in weekly_reports if r["week_start"] <= d <= r["week_end"]),
+                "Other",
+            )
+        )
+        pivot_spent = mat_src.pivot_table(
+            index="category_name",
+            columns="Week",
+            values="amount",
+            aggfunc="sum",
+            fill_value=0.0,
+        )
+        ordered_cols = [lbl for lbl in week_labels if lbl in pivot_spent.columns]
+        if ordered_cols:
+            pivot_spent = pivot_spent[ordered_cols]
+            pivot_spent["Period Total"] = pivot_spent.sum(axis=1).round(2)
+            with st.expander("📊 Actual Spending Matrix (Category × Week)", expanded=False):
+                st.dataframe(
+                    pivot_spent.style.format("${:,.2f}"),
+                    use_container_width=True,
+                )
 
     # Inline Expense Editor
     if not period_exp.empty:
