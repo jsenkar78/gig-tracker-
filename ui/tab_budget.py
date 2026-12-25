@@ -231,19 +231,19 @@ def render_budget_tab(
     )
     m4.metric("Gross Gig Income", f"${p_sum['total_gross']:,.2f}")
 
-    # Pacing panel
+    # Pacing panel (positional signature matching ui/pacing_card.py)
     try:
-        render_pacing_panel(
-            period_start=p_start,
-            period_end=p_end,
-            week_ranges=week_ranges,
-            weekly_earned_map=weekly_earned_map,
-            period_reports=weekly_reports,
-            period_summary=p_sum,
-        )
+        render_pacing_panel(p_start, p_end, week_ranges, weekly_earned_map)
     except TypeError:
         try:
-            render_pacing_panel(p_start, p_end, week_ranges, weekly_earned_map)
+            render_pacing_panel(
+                p_start,
+                p_end,
+                week_ranges,
+                weekly_earned_map,
+                period_reports=weekly_reports,
+                period_summary=p_sum,
+            )
         except Exception as exc:
             st.caption(f"Pacing panel unavailable: {exc}")
 
