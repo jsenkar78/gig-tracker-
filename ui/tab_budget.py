@@ -1,5 +1,4 @@
-from datetime import timedelta
-from datetime import date
+from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
@@ -181,9 +180,13 @@ def render_budget_tab(
     period_budget_map: dict[tuple[str, str], float] = {}
     weekly_budget_maps: dict[date, dict[tuple[str, str], float]] = {}
     weekly_reports: list[dict] = []
+    week_ranges: list[tuple[date, date]] = []
+    weekly_earned_map: dict[date, float] = {}
 
     for wk_idx, wk_start in enumerate(period_weeks, start=1):
         wk_end = wk_start + timedelta(days=6)
+        week_ranges.append((wk_start, wk_end))
+
         wk_bmap = category_budget_map_for_week(budget_bills, wk_start, wk_idx=wk_idx, weeks_in_period=total_weeks)
         weekly_budget_maps[wk_start] = wk_bmap
         for k, v in wk_bmap.items():
@@ -194,6 +197,8 @@ def render_budget_tab(
             wk_gross = float(
                 period_biz[(period_biz["entry_date"] >= wk_start) & (period_biz["entry_date"] <= wk_end)]["income"].sum()
             )
+        weekly_earned_map[wk_start] = round(wk_gross, 2)
+
         wk_spent = 0.0
         if not period_exp.empty:
             wk_spent = float(
@@ -226,17 +231,19 @@ def render_budget_tab(
     )
     m4.metric("Gross Gig Income", f"${p_sum['total_gross']:,.2f}")
 
-    # Pacing panel (matches existing pacing_card signature)
+    # Pacing panel
     try:
         render_pacing_panel(
-            period_reports=weekly_reports,
-            period_summary=p_sum,
             period_start=p_start,
             period_end=p_end,
+            week_ranges=week_ranges,
+            weekly_earned_map=weekly_earned_map,
+            period_reports=weekly_reports,
+            period_summary=p_sum,
         )
     except TypeError:
         try:
-            render_pacing_panel(weekly_reports, p_sum)
+            render_pacing_panel(p_start, p_end, week_ranges, weekly_earned_map)
         except Exception as exc:
             st.caption(f"Pacing panel unavailable: {exc}")
 
